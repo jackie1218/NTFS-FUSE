@@ -493,6 +493,51 @@ static ntfs_err_t rp_al_write_bytes(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     return err;
 }
 
+/* Splice live base-FRS $ATTRIBUTE_LIST record into orig_frs before rollback write. */
+static void rp_splice_live_al(uint8_t *orig_frs, const uint8_t *live_frs, size_t frs_size) {
+    ntfs_attr_hdr_t lhdr, ohdr;
+    size_t loff = 0, ooff = 0;
+    if (ntfs_frs_find_attr(live_frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0,
+                           &lhdr, &loff) != NTFS_OK ||
+        ntfs_frs_find_attr(orig_frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0,
+                           &ohdr, &ooff) != NTFS_OK) {
+        return;
+    }
+    if (!ntfs_range_ok(loff, lhdr.length, frs_size)) {
+        return;
+    }
+    ntfs_mft_hdr_t mhdr;
+    if (ntfs_mft_parse_hdr(orig_frs, frs_size, &mhdr) != NTFS_OK) {
+        return;
+    }
+    if ((size_t)mhdr.bytes_in_use - (size_t)ohdr.length + (size_t)lhdr.length >
+        (size_t)mhdr.bytes_allocated) {
+        return;
+    }
+    if (ntfs_frs_delete_attr_at(orig_frs, frs_size, ooff) != NTFS_OK ||
+        ntfs_mft_parse_hdr(orig_frs, frs_size, &mhdr) != NTFS_OK) {
+        return;
+    }
+    size_t ins_off = mhdr.attrs_offset;
+    ntfs_attr_iter_t it;
+    if (ntfs_attr_iter_init(orig_frs, frs_size, &it) == NTFS_OK) {
+        ntfs_attr_hdr_t ah;
+        size_t aoff = 0;
+        while (ntfs_attr_iter_next(&it, &ah, &aoff) == NTFS_OK) {
+            if (ah.type > NTFS_AT_ATTRIBUTE_LIST) {
+                ins_off = aoff;
+                break;
+            }
+            ins_off = aoff + ah.length;
+        }
+    }
+    memmove(orig_frs + ins_off + lhdr.length, orig_frs + ins_off,
+            (size_t)mhdr.bytes_in_use - ins_off);
+    memcpy(orig_frs + ins_off, live_frs + loff, lhdr.length);
+    mhdr.bytes_in_use += lhdr.length;
+    (void)ntfs_mft_write_hdr(orig_frs, frs_size, &mhdr);
+}
+
 /* Deferred post-commit cleanup of old unnamed $REPARSE_POINT in extension FRSs. */
 static void rp_clean_ext_reparse(ntfs_volume_t *vol, size_t frs_size,
                                  const ntfs_mft_no_t *ext_nos, size_t ext_cnt) {
@@ -681,7 +726,7 @@ ntfs_err_t ntfs_reparse_set(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
 
     /* Pre-spill on unmodified base FRS before deleting anything so rollback snapshot is always valid */
     {
-        const size_t min_need = 24u; /* 24B empty $REPARSE_POINT placeholder */
+        const size_t min_need = 80u; /* 80B non-res $REPARSE_POINT header budget */
         const size_t res_need = (raw_len <= frs_size) ? NTFS_ALIGN8(24u + raw_len) : 0u;
         for (int sp = 0; sp < 4; ++sp) {
             ntfs_mft_hdr_t chdr;
@@ -913,19 +958,53 @@ ntfs_err_t ntfs_reparse_set(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         }
         sync_frs_parent_i30_reparse(vol, frs, frs_size, file_ref);
     } else if (base_written) {
-        /* Roll back cleanly to post-spill snapshot (old ext FRSs & old_rp_rl were never touched) */
+        /* Roll back cleanly to post-spill snapshot (old ext FRSs & old_rp_rl were never touched).
+         * Always capture newly allocated clusters first, restore orig_frs, and ONLY THEN free them. */
+        ntfs_runlist_t rb_al_rl, rb_rp_rl;
+        ntfs_runlist_init(&rb_al_rl);
+        ntfs_runlist_init(&rb_rp_rl);
+        bool free_rb_al = false;
+        bool free_rb_rp = false;
+
+        if (need_pwrite) {
+            ntfs_attr_handle_t cur_rp;
+            if (ntfs_attr_open(vol, mft_no, NTFS_AT_REPARSE_POINT, NULL, 0, &cur_rp) == NTFS_OK) {
+                if (cur_rp.non_resident && ntfs_runlist_merge(&rb_rp_rl, &cur_rp.runlist) == NTFS_OK) {
+                    free_rb_rp = true;
+                }
+                ntfs_attr_close(&cur_rp);
+            }
+        }
+
         if (has_al && orig_al_nr && orig_al) {
             (void)rp_al_write_bytes(vol, mft_no, orig_al, orig_al_len);
+            uint8_t *live_frs = (uint8_t *)malloc(frs_size);
+            if (live_frs) {
+                if (ntfs_mft_read_record(vol, mft_no, live_frs) == NTFS_OK) {
+                    rp_splice_live_al(orig_frs, live_frs, frs_size);
+                }
+                free(live_frs);
+            }
         } else if (has_al && !orig_al_nr) {
             ntfs_attr_handle_t cur_al;
             if (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &cur_al) == NTFS_OK) {
-                if (cur_al.non_resident && vol->alloc) {
-                    (void)ntfs_free_clusters(vol->alloc, &cur_al.runlist);
+                if (cur_al.non_resident && ntfs_runlist_merge(&rb_al_rl, &cur_al.runlist) == NTFS_OK) {
+                    free_rb_al = true;
                 }
                 ntfs_attr_close(&cur_al);
             }
         }
-        (void)ntfs_mft_write_record(vol, mft_no, orig_frs);
+
+        if (ntfs_mft_write_record(vol, mft_no, orig_frs) == NTFS_OK && vol->alloc) {
+            if (free_rb_al) {
+                (void)ntfs_free_clusters(vol->alloc, &rb_al_rl);
+            }
+            if (free_rb_rp) {
+                (void)ntfs_free_clusters(vol->alloc, &rb_rp_rl);
+            }
+        }
+        ntfs_runlist_free(&rb_al_rl);
+        ntfs_runlist_free(&rb_rp_rl);
     }
 
     free(new_al);

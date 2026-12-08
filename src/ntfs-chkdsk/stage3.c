@@ -263,18 +263,44 @@ static bool find_secure_index_root(chkdsk_ctx_t *ctx, const uint8_t *idx_name,
                            out_hdr, out_off) == NTFS_OK && !out_hdr->non_resident) {
         return true;
     }
-    if (NTFS_MFT_SECURE < ctx->total_mft_records && ctx->frs_info[NTFS_MFT_SECURE].has_attr_list) {
-        for (ntfs_mft_no_t e = 0; e < ctx->total_mft_records; e++) {
-            const chkdsk_frs_info_t *ei = &ctx->frs_info[e];
-            if (ei->in_use && !ei->is_base && ei->base_frs == NTFS_MFT_SECURE) {
-                if (ntfs_mft_read_record(ctx->vol, e, frs_buf) == NTFS_OK &&
-                    secure_ext_belongs_to_9(frs_buf, frs_size) &&
-                    ntfs_frs_find_attr(frs_buf, frs_size, NTFS_AT_INDEX_ROOT, idx_name, 4u,
-                                       out_hdr, out_off) == NTFS_OK && !out_hdr->non_resident) {
-                    return true;
+    ntfs_attr_handle_t al_h;
+    if (ntfs_attr_open(ctx->vol, NTFS_MFT_SECURE, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h) == NTFS_OK) {
+        size_t al_len = (size_t)al_h.data_size;
+        uint8_t *al_buf = (al_len > 0 && al_len <= 16u * 1024u * 1024u)
+                              ? (uint8_t *)malloc(al_len)
+                              : NULL;
+        size_t got = 0;
+        if (al_buf != NULL &&
+            ntfs_attr_pread(&al_h, al_buf, al_len, 0, &got) == NTFS_OK && got == al_len) {
+            size_t pos = 0;
+            while (pos + 26u <= al_len) {
+                uint32_t etype = ntfs_le32(al_buf + pos);
+                uint16_t elen = ntfs_le16(al_buf + pos + 4u);
+                uint8_t enlen = al_buf[pos + 6u];
+                uint8_t enoff = al_buf[pos + 7u];
+                if (elen < 26u || (elen & 7u) != 0 || pos + elen > al_len) {
+                    break;
                 }
+                if (etype == NTFS_AT_INDEX_ROOT && enlen == 4u &&
+                    (size_t)enoff + 8u <= (size_t)elen &&
+                    memcmp(al_buf + pos + enoff, idx_name, 8u) == 0) {
+                    ntfs_mft_no_t eno = NTFS_MFT_NO(ntfs_le64(al_buf + pos + 16u));
+                    if (eno != NTFS_MFT_SECURE &&
+                        ntfs_mft_read_record(ctx->vol, eno, frs_buf) == NTFS_OK &&
+                        secure_ext_belongs_to_9(frs_buf, frs_size) &&
+                        ntfs_frs_find_attr(frs_buf, frs_size, NTFS_AT_INDEX_ROOT, idx_name, 4u,
+                                           out_hdr, out_off) == NTFS_OK &&
+                        !out_hdr->non_resident) {
+                        free(al_buf);
+                        ntfs_attr_close(&al_h);
+                        return true;
+                    }
+                }
+                pos += elen;
             }
         }
+        free(al_buf);
+        ntfs_attr_close(&al_h);
     }
     return false;
 }
@@ -329,15 +355,32 @@ static bool verify_secure_index_structure(chkdsk_ctx_t *ctx, const uint8_t *idx_
     return ok;
 }
 
+static bool secure_al_name_gt_4(const uint8_t *ename, uint8_t enlen, const uint8_t *target4) {
+    size_t n = (enlen < 4u) ? (size_t)enlen : 4u;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t a = ntfs_le16(ename + i * 2u);
+        uint16_t b = ntfs_le16(target4 + i * 2u);
+        if (a != b) {
+            return a > b;
+        }
+    }
+    return enlen > 4u;
+}
+
 /* Build updated $ATTRIBUTE_LIST for $Secure replacing all attrs named `idx_name` with new $INDEX_ROOT */
 static ntfs_err_t build_updated_secure_al(const uint8_t *old_al, size_t old_len,
                                           const uint8_t *idx_name, ntfs_mft_ref_t base_ref,
                                           uint16_t new_ir_inst,
-                                          uint8_t **out_buf, size_t *out_len) {
+                                          uint8_t **out_buf, size_t *out_len,
+                                          ntfs_mft_no_t **out_dropped_exts,
+                                          size_t *out_dropped_cnt) {
     uint8_t *new_al = (uint8_t *)malloc(old_len + 40u);
     if (new_al == NULL) {
         return NTFS_ERR_NOMEM;
     }
+    ntfs_mft_no_t *dropped = NULL;
+    size_t dropped_cnt = 0;
+    size_t dropped_cap = 0;
     size_t npos = 0;
     bool inserted = false;
     size_t pos = 0;
@@ -354,10 +397,38 @@ static ntfs_err_t build_updated_secure_al(const uint8_t *old_al, size_t old_len,
                          enlen == 4u && (size_t)enoff + 8u <= (size_t)elen &&
                          memcmp(old_al + pos + enoff, idx_name, 8u) == 0;
         if (is_target) {
+            ntfs_mft_no_t eno = NTFS_MFT_NO(ntfs_le64(old_al + pos + 16u));
+            if (eno != NTFS_MFT_SECURE && out_dropped_exts != NULL) {
+                bool dup = false;
+                for (size_t i = 0; i < dropped_cnt; i++) {
+                    if (dropped[i] == eno) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    if (dropped_cnt == dropped_cap) {
+                        size_t ncap = (dropped_cap == 0) ? 4u : dropped_cap * 2u;
+                        ntfs_mft_no_t *nb = (ntfs_mft_no_t *)realloc(dropped, ncap * sizeof(*nb));
+                        if (nb == NULL) {
+                            free(dropped);
+                            free(new_al);
+                            return NTFS_ERR_NOMEM;
+                        }
+                        dropped = nb;
+                        dropped_cap = ncap;
+                    }
+                    dropped[dropped_cnt++] = eno;
+                }
+            }
             pos += elen;
             continue;
         }
-        if (!inserted && etype > NTFS_AT_INDEX_ROOT) {
+        if (!inserted &&
+            (etype > NTFS_AT_INDEX_ROOT ||
+             (etype == NTFS_AT_INDEX_ROOT &&
+              (size_t)enoff + (size_t)enlen * 2u <= (size_t)elen &&
+              secure_al_name_gt_4(old_al + pos + enoff, enlen, idx_name)))) {
             memset(new_al + npos, 0, 40u);
             ntfs_put_le32(new_al + npos + 0, NTFS_AT_INDEX_ROOT);
             ntfs_put_le16(new_al + npos + 4, 40u);
@@ -388,6 +459,14 @@ static ntfs_err_t build_updated_secure_al(const uint8_t *old_al, size_t old_len,
     }
     *out_buf = new_al;
     *out_len = npos;
+    if (out_dropped_exts != NULL) {
+        *out_dropped_exts = dropped;
+    } else {
+        free(dropped);
+    }
+    if (out_dropped_cnt != NULL) {
+        *out_dropped_cnt = dropped_cnt;
+    }
     return NTFS_OK;
 }
 
@@ -460,17 +539,22 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
 
     err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_INDEX_ROOT,
                                         idx_name, 4u, 0u, root_val, sizeof(root_val));
-    if (err == NTFS_ERR_NOSPC) {
-        if (ntfs_mft_spill_to_extension(vol, NTFS_MFT_SECURE, frs) == NTFS_OK) {
-            ctx->frs_info[NTFS_MFT_SECURE].has_attr_list = true;
-            err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_INDEX_ROOT,
-                                                idx_name, 4u, 0u, root_val, sizeof(root_val));
+    for (int sp = 0; err == NTFS_ERR_NOSPC && sp < 4; sp++) {
+        if (ntfs_mft_spill_to_extension(vol, NTFS_MFT_SECURE, frs) != NTFS_OK) {
+            break;
         }
+        if (NTFS_MFT_SECURE < ctx->total_mft_records) {
+            ctx->frs_info[NTFS_MFT_SECURE].has_attr_list = true;
+        }
+        err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_INDEX_ROOT,
+                                            idx_name, 4u, 0u, root_val, sizeof(root_val));
     }
 
     bool has_nonres_al = false;
     uint8_t *nonres_new_al = NULL;
     size_t nonres_new_len = 0;
+    ntfs_mft_no_t *dropped_exts = NULL;
+    size_t dropped_cnt = 0;
 
     if (err == NTFS_OK) {
         ntfs_attr_hdr_t ir_ah;
@@ -489,7 +573,8 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
                 uint8_t *new_al = NULL;
                 size_t new_al_len = 0;
                 err = build_updated_secure_al(frs + al_off + al_ah.value_offset, al_ah.value_length,
-                                              idx_name, base_ref, new_ir_inst, &new_al, &new_al_len);
+                                              idx_name, base_ref, new_ir_inst, &new_al, &new_al_len,
+                                              &dropped_exts, &dropped_cnt);
                 if (err == NTFS_OK) {
                     uint8_t *staged = (uint8_t *)malloc(frs_size);
                     if (staged == NULL) {
@@ -503,6 +588,13 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
                         }
                         if (err == NTFS_OK) {
                             memcpy(frs, staged, frs_size);
+                        } else if (err == NTFS_ERR_NOSPC) {
+                            /* Keep intact old resident $ATTRIBUTE_LIST in frs; promote after writing frs */
+                            has_nonres_al = true;
+                            nonres_new_al = new_al;
+                            nonres_new_len = new_al_len;
+                            new_al = NULL;
+                            err = NTFS_OK;
                         }
                         free(staged);
                     }
@@ -521,7 +613,8 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
                         err = NTFS_ERR_IO;
                     } else {
                         err = build_updated_secure_al(old_al, old_len, idx_name, base_ref, new_ir_inst,
-                                                      &nonres_new_al, &nonres_new_len);
+                                                      &nonres_new_al, &nonres_new_len,
+                                                      &dropped_exts, &dropped_cnt);
                         if (err == NTFS_OK) {
                             has_nonres_al = true;
                         }
@@ -554,14 +647,10 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
     }
     free(nonres_new_al);
 
-    /* Clean old idx_name attributes from $Secure extension FRSs before freeing old clusters */
-    if (err == NTFS_OK && NTFS_MFT_SECURE < ctx->total_mft_records &&
-        ctx->frs_info[NTFS_MFT_SECURE].has_attr_list) {
-        for (ntfs_mft_no_t e = 0; e < ctx->total_mft_records; e++) {
-            chkdsk_frs_info_t *ei = &ctx->frs_info[e];
-            if (!ei->in_use || ei->is_base || ei->base_frs != NTFS_MFT_SECURE) {
-                continue;
-            }
+    /* Clean old idx_name attributes from $Secure extension FRSs recorded in old_al before freeing old clusters */
+    if (err == NTFS_OK && dropped_cnt > 0 && dropped_exts != NULL) {
+        for (size_t di = 0; di < dropped_cnt; di++) {
+            ntfs_mft_no_t e = dropped_exts[di];
             if (ntfs_mft_read_record(vol, e, frs) != NTFS_OK || !secure_ext_belongs_to_9(frs, frs_size)) {
                 continue;
             }
@@ -582,13 +671,16 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
                     ehdr.attrs_offset + 4u <= frs_size &&
                     ntfs_le32(frs + ehdr.attrs_offset) == NTFS_AT_END) {
                     (void)ntfs_mft_free_record(vol, e);
-                    ei->in_use = false;
+                    if (e < ctx->total_mft_records) {
+                        ctx->frs_info[e].in_use = false;
+                    }
                 } else {
                     (void)ntfs_mft_write_record(vol, e, frs);
                 }
             }
         }
     }
+    free(dropped_exts);
     free(frs);
 
     if (err == NTFS_OK) {

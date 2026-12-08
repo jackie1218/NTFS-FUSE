@@ -2164,14 +2164,21 @@ static ntfs_err_t idx_insert_at_level(idx_ctx_t *ctx,
         return err;
     }
 
-    /* Snapshot original node buffer for full rollback if parent split/insert fails */
+    /* Read unmodified on-disk node block for full rollback if parent split/insert fails */
     uint8_t *orig_node_buf = (uint8_t *)malloc(ctx->block_size);
     if (!orig_node_buf) {
         (void)idx_free_block(ctx, left_vcn);
         free(comb);
         return NTFS_ERR_NOMEM;
     }
-    memcpy(orig_node_buf, node->buf, ctx->block_size);
+    ntfs_index_block_hdr_t orig_hdr;
+    err = idx_read_block(ctx, node->vcn, orig_node_buf, &orig_hdr);
+    if (err != NTFS_OK) {
+        free(orig_node_buf);
+        (void)idx_free_block(ctx, left_vcn);
+        free(comb);
+        return err;
+    }
 
     /* Populate right block (original node->vcn): entries [median_off + median_ent.length .. comb_len) */
     size_t right_start = median_off + median_ent.length;
@@ -2731,6 +2738,17 @@ static ntfs_err_t idx_delete_generic(idx_ctx_t *ctx, const void *key, size_t key
                                 (end_e.flags & NTFS_IE_NODE) != 0u) {
                                 ntfs_put_sle64(anc.buf + a_last_off + end_e.length - 8u,
                                                a_last_e.subnode_vcn);
+                            }
+                        } else {
+                            ntfs_index_entry_t end_e;
+                            if (ntfs_index_entry_parse(anc.buf + a_last_off,
+                                                       anc.hdr_off + anc.hdr.index_length - a_last_off,
+                                                       &end_e) == NTFS_OK &&
+                                (end_e.flags & NTFS_IE_NODE) != 0u && end_e.length >= 24u) {
+                                ntfs_put_le16(anc.buf + a_last_off + 0x08, (uint16_t)(end_e.length - 8u));
+                                ntfs_put_le16(anc.buf + a_last_off + 0x0C,
+                                              (uint16_t)(end_e.flags & ~NTFS_IE_NODE));
+                                anc.hdr.index_length -= 8u;
                             }
                         }
                         err = idx_save_node(ctx, &anc);
@@ -3458,7 +3476,58 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
         ntfs_attr_close(&old_bm);
     }
 
-    /* Check if directory has an $ATTRIBUTE_LIST (spilled attributes in extension FRSs) */
+    /* Pre-spill on unmodified base FRS BEFORE stripping $I30 so disk is never left without $I30.
+     * Reserve 80B for fresh small $INDEX_ROOT + 40B for resident $ATTRIBUTE_LIST entry growth. */
+    {
+        const size_t min_ir_bytes  = 80u;       /* NTFS_ALIGN8(24 + 8) + 48 */
+        const size_t al_grow_bytes = 40u;       /* ir_al_ent */
+        for (int sp = 0; sp < 4; ++sp) {
+            ntfs_mft_hdr_t chdr;
+            if (ntfs_mft_parse_hdr(frs, frs_size, &chdr) != NTFS_OK) {
+                err = NTFS_ERR_CORRUPT;
+                break;
+            }
+            size_t base_i30_bytes = 0;
+            ntfs_attr_iter_t it;
+            if (ntfs_attr_iter_init(frs, frs_size, &it) == NTFS_OK) {
+                ntfs_attr_hdr_t ah_s;
+                size_t aoff_s = 0;
+                while (ntfs_attr_iter_next(&it, &ah_s, &aoff_s) == NTFS_OK) {
+                    const uint8_t *aname = (ah_s.name_length > 0 &&
+                                            ntfs_range_ok(aoff_s + ah_s.name_offset,
+                                                          (size_t)ah_s.name_length * 2u, frs_size))
+                                               ? (frs + aoff_s + ah_s.name_offset)
+                                               : NULL;
+                    if (al_entry_is_i30(ah_s.type, ah_s.name_length, aname)) {
+                        base_i30_bytes += ah_s.length;
+                    }
+                }
+            }
+            size_t free_after_del = (chdr.bytes_allocated > chdr.bytes_in_use
+                                         ? (size_t)(chdr.bytes_allocated - chdr.bytes_in_use)
+                                         : 0u) +
+                                    base_i30_bytes;
+            if (free_after_del >= min_ir_bytes + al_grow_bytes) {
+                break;
+            }
+            ntfs_err_t serr = ntfs_mft_spill_to_extension(vol, dir_mft_no, frs);
+            if (serr != NTFS_OK) {
+                if (free_after_del < min_ir_bytes) {
+                    err = serr;
+                }
+                break;
+            }
+        }
+        if (err != NTFS_OK) {
+            ntfs_runlist_free(&old_ia_rl);
+            ntfs_runlist_free(&old_bm_rl);
+            pthread_mutex_unlock(&vol->dir_op_locks[dir_mft_no & 63u]);
+            free(frs);
+            return err;
+        }
+    }
+
+    /* Check if directory has an $ATTRIBUTE_LIST (post-spill) and read it (propagating errors) */
     bool     has_al   = false;
     bool     al_nr    = false;
     uint8_t *al_buf   = NULL;
@@ -3470,17 +3539,31 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
         has_al = true;
         al_nr  = (al_hdr.non_resident != 0u);
         ntfs_attr_handle_t al_h;
-        if (ntfs_attr_open(vol, dir_mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h) == NTFS_OK) {
-            if (al_h.data_size > 0 && al_h.data_size <= 262144u) {
+        err = ntfs_attr_open(vol, dir_mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h);
+        if (err == NTFS_OK) {
+            if (al_h.data_size > 262144u) {
+                err = NTFS_ERR_CORRUPT;
+            } else if (al_h.data_size > 0u) {
                 al_buf = (uint8_t *)malloc((size_t)al_h.data_size);
-                if (al_buf) {
+                if (!al_buf) {
+                    err = NTFS_ERR_NOMEM;
+                } else {
                     size_t got = 0;
-                    if (ntfs_attr_pread(&al_h, al_buf, (size_t)al_h.data_size, 0, &got) == NTFS_OK) {
+                    err = ntfs_attr_pread(&al_h, al_buf, (size_t)al_h.data_size, 0, &got);
+                    if (err == NTFS_OK) {
                         al_len = got;
                     }
                 }
             }
             ntfs_attr_close(&al_h);
+        }
+        if (err != NTFS_OK) {
+            free(al_buf);
+            ntfs_runlist_free(&old_ia_rl);
+            ntfs_runlist_free(&old_bm_rl);
+            pthread_mutex_unlock(&vol->dir_op_locks[dir_mft_no & 63u]);
+            free(frs);
+            return err;
         }
     }
 
@@ -3521,65 +3604,6 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_INDEX_ROOT,
                                         NTFS_IDX_NAME_I30, 4u, 0u,
                                         empty_root, sizeof(empty_root));
-    if (err == NTFS_ERR_NOSPC) {
-        /* Base FRS is full with other attrs (e.g. $EA/$DATA): spill non-$I30 attrs and retry */
-        bool spilled = false;
-        for (int sp = 0; sp < 4 && err == NTFS_ERR_NOSPC; ++sp) {
-            ntfs_err_t serr = ntfs_mft_spill_to_extension(vol, dir_mft_no, frs);
-            if (serr != NTFS_OK) {
-                err = serr;
-                break;
-            }
-            spilled = true;
-            err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_INDEX_ROOT,
-                                                NTFS_IDX_NAME_I30, 4u, 0u,
-                                                empty_root, sizeof(empty_root));
-        }
-        /* Always refresh AL metadata/buffer after spill (resident or non-resident) */
-        if (err == NTFS_OK && spilled &&
-            ntfs_frs_find_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0,
-                               &al_hdr, &al_off) == NTFS_OK) {
-            has_al = true;
-            al_nr  = (al_hdr.non_resident != 0u);
-            free(al_buf);
-            al_buf = NULL;
-            al_len = 0;
-            if (!al_nr) {
-                size_t voff = al_off + al_hdr.value_offset;
-                if (!ntfs_range_ok(voff, al_hdr.value_length, frs_size)) {
-                    err = NTFS_ERR_CORRUPT;
-                } else {
-                    al_buf = (uint8_t *)malloc(al_hdr.value_length);
-                    if (!al_buf) {
-                        err = NTFS_ERR_NOMEM;
-                    } else {
-                        memcpy(al_buf, frs + voff, al_hdr.value_length);
-                        al_len = al_hdr.value_length;
-                    }
-                }
-            } else {
-                ntfs_attr_handle_t al_h;
-                err = ntfs_attr_open(vol, dir_mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h);
-                if (err == NTFS_OK) {
-                    if (al_h.data_size > 0u && al_h.data_size <= 262144u) {
-                        al_buf = (uint8_t *)malloc((size_t)al_h.data_size);
-                        if (!al_buf) {
-                            err = NTFS_ERR_NOMEM;
-                        } else {
-                            size_t got = 0;
-                            err = ntfs_attr_pread(&al_h, al_buf, (size_t)al_h.data_size, 0, &got);
-                            if (err == NTFS_OK) {
-                                al_len = got;
-                            }
-                        }
-                    } else if (al_h.data_size > 262144u) {
-                        err = NTFS_ERR_CORRUPT;
-                    }
-                    ntfs_attr_close(&al_h);
-                }
-            }
-        }
-    }
     if (err != NTFS_OK) {
         free(al_buf);
         ntfs_runlist_free(&old_ia_rl);
@@ -3594,8 +3618,9 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     ntfs_mft_no_t *ext_to_clean = NULL;
     size_t         ext_clean_cnt = 0;
     size_t         ext_clean_cap = 0;
-    uint8_t *new_al     = NULL;
-    size_t   new_al_len = 0;
+    uint8_t *new_al          = NULL;
+    size_t   new_al_len      = 0;
+    bool     al_pwrite_after = al_nr;
     if (has_al && al_buf != NULL && al_len > 0) {
         ntfs_attr_hdr_t new_ir_hdr;
         size_t new_ir_off = 0;
@@ -3618,7 +3643,9 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
         memcpy(ir_al_ent + 26u, NTFS_IDX_NAME_I30, 8u);
 
         new_al = (uint8_t *)malloc(al_len + sizeof(ir_al_ent));
-        if (new_al) {
+        if (!new_al) {
+            err = NTFS_ERR_NOMEM;
+        } else {
             bool inserted_ir = false;
             size_t pos = 0;
             while (pos + 26u <= al_len) {
@@ -3679,12 +3706,23 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
             }
 
             if (!al_nr) {
+                /* Only replace resident AL in-place if it fits; otherwise auto-promote via pwrite */
+                ntfs_mft_hdr_t chdr;
                 if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0,
-                                       &al_hdr, &al_off) == NTFS_OK) {
-                    (void)ntfs_frs_delete_attr_at(frs, frs_size, al_off);
+                                       &al_hdr, &al_off) == NTFS_OK &&
+                    ntfs_mft_parse_hdr(frs, frs_size, &chdr) == NTFS_OK) {
+                    size_t new_al_attr_len = NTFS_ALIGN8(24u + new_al_len);
+                    size_t free_bytes      = (chdr.bytes_allocated > chdr.bytes_in_use)
+                                                 ? (size_t)(chdr.bytes_allocated - chdr.bytes_in_use)
+                                                 : 0u;
+                    if (new_al_attr_len <= (size_t)al_hdr.length + free_bytes) {
+                        (void)ntfs_frs_delete_attr_at(frs, frs_size, al_off);
+                        err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST,
+                                                            NULL, 0, 0u, new_al, new_al_len);
+                    } else {
+                        al_pwrite_after = true;
+                    }
                 }
-                err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST,
-                                                    NULL, 0, 0u, new_al, new_al_len);
             }
         }
     }
@@ -3695,8 +3733,8 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     }
     free(frs);
 
-    /* If $ATTRIBUTE_LIST was non-resident, update its stream now */
-    if (err == NTFS_OK && has_al && al_nr && new_al != NULL) {
+    /* If $ATTRIBUTE_LIST was non-resident or overflowed resident space, update via pwrite */
+    if (err == NTFS_OK && has_al && al_pwrite_after && new_al != NULL) {
         ntfs_attr_handle_t al_h;
         err = ntfs_attr_open(vol, dir_mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h);
         if (err == NTFS_OK) {

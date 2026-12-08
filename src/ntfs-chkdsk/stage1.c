@@ -136,6 +136,8 @@ static ntfs_err_t record_crosslink(chkdsk_ctx_t *ctx, ntfs_lcn_t lcn, uint64_t l
     cl->lcn = lcn;
     cl->len = len;
     cl->owner_frs = owner_frs;
+    cl->base_frs = (owner_frs < ctx->total_mft_records && !ctx->frs_info[owner_frs].is_base)
+                 ? ctx->frs_info[owner_frs].base_frs : owner_frs;
     cl->attr_type = attr_type;
     cl->attr_name_len = name_len;
     if (name != NULL && name_len > 0) {
@@ -415,10 +417,12 @@ static void sync_vol_bitmap_from_alloc(chkdsk_ctx_t *ctx) {
         return;
     }
     chkdsk_bitmap_t disk_bm;
-    if (chkdsk_bitmap_init(&disk_bm, ctx->vol_bitmap.nbits) == NTFS_OK) {
-        size_t rlen = (bm_attr.data_size < disk_bm.nbytes) ? (size_t)bm_attr.data_size : disk_bm.nbytes;
+    if (bm_attr.data_size >= ctx->vol_bitmap.nbytes &&
+        chkdsk_bitmap_init(&disk_bm, ctx->vol_bitmap.nbits) == NTFS_OK) {
         size_t got = 0;
-        if (rlen > 0 && ntfs_attr_pread(&bm_attr, disk_bm.bits, rlen, 0, &got) == NTFS_OK) {
+        if (disk_bm.nbytes > 0 &&
+            ntfs_attr_pread(&bm_attr, disk_bm.bits, disk_bm.nbytes, 0, &got) == NTFS_OK &&
+            got == disk_bm.nbytes) {
             for (uint64_t c = 0; c < ctx->vol_bitmap.nbits; c++) {
                 if (!chkdsk_bitmap_get(&ctx->bad_bitmap, c)) {
                     if (chkdsk_bitmap_get(&disk_bm, c)) {
@@ -449,14 +453,24 @@ static void refresh_frs_info_after_spill(chkdsk_ctx_t *ctx, ntfs_mft_no_t base_n
         (void)chkdsk_bitmap_grow(&ctx->mft_bitmap, new_n);
     }
 
-    if (base_no < ctx->total_mft_records) {
-        ctx->frs_info[base_no].has_attr_list = true;
-        ctx->frs_info[base_no].attr_list_verified = true;
+    /* Clear old extension entries of base_no before re-marking surviving ones from live $ATTRIBUTE_LIST */
+    for (ntfs_mft_no_t e = 0; e < ctx->total_mft_records; e++) {
+        if (ctx->frs_info[e].in_use && !ctx->frs_info[e].is_base &&
+            ctx->frs_info[e].base_frs == base_no) {
+            ctx->frs_info[e].in_use = false;
+            ctx->frs_info[e].base_frs = 0;
+            ctx->frs_info[e].claimed_ext = false;
+            chkdsk_bitmap_clear(&ctx->mft_bitmap, e);
+        }
     }
 
-    /* Re-read base_no's $ATTRIBUTE_LIST and mark all referenced extension FRSs in frs_info */
+    /* Re-read base_no's $ATTRIBUTE_LIST and mark all live referenced extension FRSs in frs_info */
     ntfs_attr_handle_t al_h;
     if (ntfs_attr_open(ctx->vol, base_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h) == NTFS_OK) {
+        if (base_no < ctx->total_mft_records) {
+            ctx->frs_info[base_no].has_attr_list = true;
+            ctx->frs_info[base_no].attr_list_verified = true;
+        }
         if (al_h.data_size > 0 && al_h.data_size <= 4u * 1024u * 1024u) {
             size_t al_len = (size_t)al_h.data_size;
             uint8_t *al_buf = (uint8_t *)malloc(al_len);
@@ -569,6 +583,10 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
             }
 
             bool marked_in_alloc = false;
+            bool tried_full_persist = false;
+            bool already_truncated = false;
+            ntfs_mft_no_t base_no = cl->base_frs;
+
             if (copy_ok) {
                 /* Mark replacement clusters in vol->alloc BEFORE any spill/persist to prevent aliasing! */
                 if (ctx->vol->alloc != NULL) {
@@ -582,48 +600,70 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
                     marked_in_alloc = true;
                 }
 
-                ntfs_mft_no_t base_no = ctx->frs_info[cl->owner_frs].is_base
-                                      ? cl->owner_frs : ctx->frs_info[cl->owner_frs].base_frs;
                 bool need_full_persist = false;
 
                 if (ntfs_mft_read_record(ctx->vol, cl->owner_frs, frs) == NTFS_OK) {
+                    /* Verify owner_frs still belongs to immutable base_no (not reused after earlier spill) */
+                    ntfs_mft_hdr_t ohdr;
+                    bool owner_valid = (ntfs_mft_parse_hdr(frs, frs_size, &ohdr) == NTFS_OK) &&
+                                       ((ohdr.flags & NTFS_MFT_REC_IN_USE) != 0) &&
+                                       (cl->owner_frs == base_no
+                                            ? (ohdr.base_mft_record == 0ULL)
+                                            : (ohdr.base_mft_record != 0ULL &&
+                                               NTFS_MFT_NO(ohdr.base_mft_record) == base_no));
                     ntfs_attr_hdr_t ah;
                     size_t aoff = 0;
-                    ntfs_err_t ferr = find_nonres_attr_for_vcn(frs, frs_size, cl->attr_type,
-                                                               cl->attr_name_len > 0 ? cl->attr_name : NULL,
-                                                               cl->attr_name_len, cl->vcn, &ah, &aoff);
-                    if (ferr == NTFS_OK) {
-                        ntfs_runlist_t rl;
-                        ntfs_runlist_init(&rl);
-                        if (ntfs_runlist_decode(frs + aoff + ah.mapping_pairs_offset,
-                                                ah.length - ah.mapping_pairs_offset,
-                                                ah.lowest_vcn, ctx->boot.total_clusters,
-                                                &rl) == NTFS_OK &&
-                            ntfs_runlist_merge(&rl, &replacement) == NTFS_OK) {
-                            ntfs_err_t rw_err = rewrite_frs_attr_runlist(frs, frs_size, aoff, &rl);
-                            if (rw_err == NTFS_OK &&
-                                ntfs_mft_write_record(ctx->vol, cl->owner_frs, frs) == NTFS_OK) {
-                                resolved = true;
-                            } else if (rw_err == NTFS_ERR_NOSPC) {
-                                need_full_persist = true;
-                            }
-                        }
-                        ntfs_runlist_free(&rl);
-                    } else if (ferr == NTFS_ERR_NOENT) {
-                        /* Previous spill may have moved this extent to a new extension FRS */
+                    if (!owner_valid) {
                         need_full_persist = true;
+                    } else {
+                        ntfs_err_t ferr = find_nonres_attr_for_vcn(
+                            frs, frs_size, cl->attr_type,
+                            cl->attr_name_len > 0 ? cl->attr_name : NULL,
+                            cl->attr_name_len, cl->vcn, &ah, &aoff);
+                        if (ferr == NTFS_OK) {
+                            /* If cross-linked range crosses extent boundary after earlier repack, use full persist */
+                            if (ah.highest_vcn >= ah.lowest_vcn &&
+                                cl->vcn + (ntfs_vcn_t)cl->len - 1 > ah.highest_vcn) {
+                                need_full_persist = true;
+                            } else {
+                                ntfs_runlist_t rl;
+                                ntfs_runlist_init(&rl);
+                                if (ntfs_runlist_decode(frs + aoff + ah.mapping_pairs_offset,
+                                                        ah.length - ah.mapping_pairs_offset,
+                                                        ah.lowest_vcn, ctx->boot.total_clusters,
+                                                        &rl) == NTFS_OK &&
+                                    ntfs_runlist_merge(&rl, &replacement) == NTFS_OK) {
+                                    ntfs_err_t rw_err = rewrite_frs_attr_runlist(frs, frs_size, aoff, &rl);
+                                    if (rw_err == NTFS_OK &&
+                                        ntfs_mft_write_record(ctx->vol, cl->owner_frs, frs) == NTFS_OK) {
+                                        resolved = true;
+                                    } else if (rw_err == NTFS_ERR_NOSPC) {
+                                        need_full_persist = true;
+                                    }
+                                }
+                                ntfs_runlist_free(&rl);
+                            }
+                        } else if (ferr == NTFS_ERR_NOENT) {
+                            need_full_persist = true;
+                        }
                     }
                 } else {
                     need_full_persist = true;
                 }
 
                 if (!resolved && need_full_persist) {
+                    tried_full_persist = true;
                     ntfs_attr_handle_t full_attr;
                     if (ntfs_attr_open(ctx->vol, base_no, cl->attr_type,
                                        cl->attr_name_len > 0 ? cl->attr_name : NULL,
                                        cl->attr_name_len, &full_attr) == NTFS_OK) {
-                        if (ntfs_runlist_merge(&full_attr.runlist, &replacement) == NTFS_OK &&
-                            ntfs_attr_persist_nonresident(&full_attr) == NTFS_OK) {
+                        uint64_t cur_vcns = ntfs_runlist_total_clusters(&full_attr.runlist);
+                        if ((uint64_t)cl->vcn >= cur_vcns) {
+                            /* Already truncated away by an earlier disk-full fallback on this attr */
+                            already_truncated = true;
+                            resolved = true;
+                        } else if (ntfs_runlist_merge(&full_attr.runlist, &replacement) == NTFS_OK &&
+                                   ntfs_attr_persist_nonresident(&full_attr) == NTFS_OK) {
                             resolved = true;
                             refresh_frs_info_after_spill(ctx, base_no);
                         }
@@ -633,7 +673,11 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
 
                 if (resolved) {
                     cl->resolved = true;
-                    ctx->stat_crosslinks_resolved++;
+                    if (already_truncated) {
+                        rollback_replacement_runs(ctx, &replacement, marked_in_alloc);
+                    } else {
+                        ctx->stat_crosslinks_resolved++;
+                    }
                     if (cl->attr_type == NTFS_AT_INDEX_ALLOCATION && ctx->vol->indx_cache != NULL) {
                         ntfs_indx_cache_invalidate_all(ctx->vol->indx_cache);
                     }
@@ -642,27 +686,34 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
 
             if (!resolved) {
                 rollback_replacement_runs(ctx, &replacement, marked_in_alloc);
-                chkdsk_add_finding(ctx, 1, CHKDSK_SEV_ERROR, false, cl->owner_frs,
+                if (tried_full_persist) {
+                    refresh_frs_info_after_spill(ctx, base_no);
+                }
+                chkdsk_add_finding(ctx, 1, CHKDSK_SEV_ERROR, false, base_no,
                                    "Failed to duplicate/remap cross-linked clusters [%lld..%lld) in FRS %llu.",
                                    (long long)cl->lcn, (long long)(cl->lcn + (ntfs_lcn_t)cl->len),
-                                   (unsigned long long)cl->owner_frs);
-            } else {
-                chkdsk_add_finding(ctx, 1, CHKDSK_SEV_ERROR, true, cl->owner_frs,
+                                   (unsigned long long)base_no);
+            } else if (!already_truncated) {
+                chkdsk_add_finding(ctx, 1, CHKDSK_SEV_ERROR, true, base_no,
                                    "Cross-linked clusters [%lld..%lld) in FRS %llu duplicated to LCN %lld (zero data loss).",
                                    (long long)cl->lcn, (long long)(cl->lcn + (ntfs_lcn_t)cl->len),
-                                   (unsigned long long)cl->owner_frs, (long long)first_new_lcn);
+                                   (unsigned long long)base_no, (long long)first_new_lcn);
             }
             ntfs_runlist_free(&replacement);
         } else {
             /* Disk-full fallback: truncate full attribute cleanly via ntfs_attr_persist_nonresident */
-            ntfs_mft_no_t base_no = ctx->frs_info[cl->owner_frs].is_base
-                                  ? cl->owner_frs : ctx->frs_info[cl->owner_frs].base_frs;
+            ntfs_mft_no_t base_no = cl->base_frs;
             ntfs_attr_handle_t full_attr;
             if (ntfs_attr_open(ctx->vol, base_no, cl->attr_type,
                                cl->attr_name_len > 0 ? cl->attr_name : NULL,
                                cl->attr_name_len, &full_attr) == NTFS_OK && full_attr.non_resident) {
+                uint64_t cur_vcns = ntfs_runlist_total_clusters(&full_attr.runlist);
                 uint64_t new_total_vcns = (cl->vcn > 0) ? (uint64_t)cl->vcn : 0ULL;
-                if (ntfs_runlist_truncate(&full_attr.runlist, new_total_vcns) == NTFS_OK) {
+                if (new_total_vcns >= cur_vcns) {
+                    /* Already truncated below cl->vcn by an earlier cross-link */
+                    resolved = true;
+                    cl->resolved = true;
+                } else if (ntfs_runlist_truncate(&full_attr.runlist, new_total_vcns) == NTFS_OK) {
                     uint64_t new_alloc = new_total_vcns * (uint64_t)clus_size;
                     full_attr.allocated_size = new_alloc;
                     if (full_attr.data_size > new_alloc) {
@@ -687,9 +738,9 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
                 }
                 ntfs_attr_close(&full_attr);
             }
-            chkdsk_add_finding(ctx, 1, CHKDSK_SEV_ERROR, resolved, cl->owner_frs,
+            chkdsk_add_finding(ctx, 1, CHKDSK_SEV_ERROR, resolved, base_no,
                                "Insufficient free space to duplicate cross-linked clusters in FRS %llu; truncated at VCN %lld.",
-                               (unsigned long long)cl->owner_frs, (long long)cl->vcn);
+                               (unsigned long long)base_no, (long long)cl->vcn);
         }
     }
 

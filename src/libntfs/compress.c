@@ -1832,7 +1832,7 @@ ntfs_err_t ntfs_wof_decompress_on_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no
         ntfs_mft_no_t *ext_list = NULL;
         size_t ext_count = 0, ext_cap = 0;
         bool base_cleaned = false;
-        bool al_commit_ok = true;
+        bool al_commit_ok = false;
 
         if (al_attr.data_size > 0 && al_attr.data_size <= 256u * 1024u) {
             size_t al_len = (size_t)al_attr.data_size;
@@ -1929,6 +1929,8 @@ ntfs_err_t ntfs_wof_decompress_on_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no
                             }
                             al_commit_ok = (al_err == NTFS_OK);
                         }
+                    } else {
+                        al_commit_ok = true;
                     }
                 }
             }

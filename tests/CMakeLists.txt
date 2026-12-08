@@ -95,6 +95,29 @@ if(TARGET ntfs-chkdsk)
         )
     endif()
     set_tests_properties(chkdsk.exhaustive PROPERTIES LABELS "chkdsk;exhaustive")
+
+    # Real EIO bad-sector /R salvage, relocation & $BadClus verification
+    add_executable(test_chkdsk_badsector
+        chkdsk/test_chkdsk_badsector.c
+        ${CMAKE_SOURCE_DIR}/src/ntfs-chkdsk/cli.c
+        ${CMAKE_SOURCE_DIR}/src/ntfs-chkdsk/undo.c
+        ${CMAKE_SOURCE_DIR}/src/ntfs-chkdsk/preflight.c
+        ${CMAKE_SOURCE_DIR}/src/ntfs-chkdsk/stage1.c
+        ${CMAKE_SOURCE_DIR}/src/ntfs-chkdsk/stage2.c
+        ${CMAKE_SOURCE_DIR}/src/ntfs-chkdsk/stage3.c
+        ${CMAKE_SOURCE_DIR}/src/ntfs-chkdsk/stage45.c
+        ${CMAKE_SOURCE_DIR}/src/ntfs-chkdsk/report.c
+    )
+    target_include_directories(test_chkdsk_badsector PRIVATE
+        ${CMAKE_SOURCE_DIR}/src/ntfs-chkdsk
+    )
+    target_link_libraries(test_chkdsk_badsector PRIVATE
+        ntfs_test_common
+        ntfs::libntfs
+        ntfs_compile_opts
+    )
+    add_test(NAME chkdsk.badsector COMMAND test_chkdsk_badsector)
+    set_tests_properties(chkdsk.badsector PROPERTIES LABELS "chkdsk;badsector")
 endif()
 
 # Tier 4a & 4b: Live /dev/fuse Integration & ntfs-3g Interop Tests

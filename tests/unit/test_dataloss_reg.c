@@ -513,12 +513,12 @@ static void test_reg3_lznt1_partial_cu_and_resident_fallocate(void) {
         rnd[i] = (uint8_t)(rng >> 24);
     }
     size_t nw = 0, nr = 0;
-    TEST_REQUIRE_OK(ntfs_op_write(vol, fc, rnd, part_sz, 0, &nw));
+    TEST_CHECK_OK(ntfs_op_write(vol, fc, rnd, part_sz, 0, &nw));
     TEST_CHECK_EQ_U64(nw, part_sz);
 
     uint8_t tail_pat[4096];
     memset(tail_pat, 0x5E, sizeof(tail_pat));
-    TEST_REQUIRE_OK(ntfs_op_write(vol, fc, tail_pat, sizeof(tail_pat), 20u * 1024u, &nw));
+    TEST_CHECK_OK(ntfs_op_write(vol, fc, tail_pat, sizeof(tail_pat), 20u * 1024u, &nw));
     TEST_CHECK_EQ_U64(nw, sizeof(tail_pat));
 
     memset(rd, 0xAA, 24u * 1024u);
@@ -558,6 +558,94 @@ static void test_reg3_lznt1_partial_cu_and_resident_fallocate(void) {
     test_img_destroy(&img);
 }
 
+/* ==========================================================================
+ * 7. RSTR Page-0/Page-1 Tie-Break Crash #2 Regression (#145.1 / #156.2)
+ * ========================================================================== */
+static void test_reg5_rstr_tiebreak_crash2(void) {
+    test_img_t img;
+    TEST_REQUIRE_OK(test_img_create(NULL, 16, 4096, 512, "RSTR_TB", &img));
+
+    /* Mount #1: Advance active RSTR to Page 1 via checkpoint, log WAL op, Crash #1 */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+        TEST_REQUIRE(vol->journal != NULL);
+
+        TEST_CHECK_OK(ntfs_journal_checkpoint(vol->journal));
+        ntfs_txn_id_t txn = 0;
+        TEST_CHECK_OK(ntfs_journal_txn_begin(vol->journal, &txn));
+        ntfs_lcn_t lcn = (ntfs_lcn_t)vol->boot.mft_lcn;
+        uint8_t dummy[8] = { 0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4 };
+        ntfs_lsn_t lsn = 0;
+        TEST_CHECK_OK(ntfs_journal_log_op(vol->journal, txn,
+                                          NTFS_LOG_NOOP, NTFS_LOG_NOOP,
+                                          NTFS_MFT_ROOT, 0, &lcn, 1, 0, 0,
+                                          dummy, sizeof(dummy),
+                                          dummy, sizeof(dummy), &lsn));
+        TEST_CHECK_OK(ntfs_journal_flush_to_lsn(vol->journal, lsn));
+
+        /* Crash #1 without commit or clean unmount */
+        vol->opts.read_only = true;
+        (void)ntfs_volume_close(vol);
+    }
+
+    /* Mount #2: Recover Crash #1 RW WITHOUT calling ntfs_volume_sync, log another WAL op, Crash #2 */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.recover = true;
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+        TEST_REQUIRE(vol->journal != NULL);
+
+        ntfs_txn_id_t txn2 = 0;
+        TEST_CHECK_OK(ntfs_journal_txn_begin(vol->journal, &txn2));
+        ntfs_lcn_t lcn = (ntfs_lcn_t)vol->boot.mft_lcn;
+        uint8_t dummy2[8] = { 9, 8, 7, 6, 5, 4, 3, 2 };
+        ntfs_lsn_t lsn2 = 0;
+        TEST_CHECK_OK(ntfs_journal_log_op(vol->journal, txn2,
+                                          NTFS_LOG_NOOP, NTFS_LOG_NOOP,
+                                          NTFS_MFT_ROOT, 0, &lcn, 1, 0, 0,
+                                          dummy2, sizeof(dummy2),
+                                          dummy2, sizeof(dummy2), &lsn2));
+        TEST_CHECK_OK(ntfs_journal_flush_to_lsn(vol->journal, lsn2));
+
+        /* Crash #2 immediately without sync or clean unmount */
+        vol->opts.read_only = true;
+        (void)ntfs_volume_close(vol);
+    }
+
+    /* Mount #3: Inspect $LogFile status BEFORE recovery — MUST be detected as dirty (not clean!) */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.read_only = true;
+        opts.allow_dirty_ro = true;
+        opts.recover = false;
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+        TEST_REQUIRE(vol->journal != NULL);
+        ntfs_journal_status_t st;
+        TEST_CHECK_OK(ntfs_journal_get_status(vol->journal, &st));
+        TEST_CHECK(!st.is_clean);
+        TEST_CHECK_OK(ntfs_volume_close(vol));
+    }
+
+    /* Mount #4: RW recovery from Crash #2 succeeds and clean unmount restores is_clean */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.recover = true;
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+        TEST_CHECK_OK(ntfs_volume_close(vol));
+    }
+
+    test_img_destroy(&img);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && argv[1][0] != '\0') {
         g_chkdsk_bin = argv[1];
@@ -568,5 +656,6 @@ int main(int argc, char **argv) {
     RUN_TEST(test_reg2_powerloss_and_rollback_crc);
     RUN_TEST(test_reg3_journal_second_crash);
     RUN_TEST(test_reg3_lznt1_partial_cu_and_resident_fallocate);
+    RUN_TEST(test_reg5_rstr_tiebreak_crash2);
     TEST_SUMMARY("test_dataloss_reg");
 }

@@ -146,7 +146,8 @@ typedef struct chkdsk_frs_info {
 typedef struct chkdsk_crosslink {
     ntfs_lcn_t    lcn;
     uint64_t      len;
-    ntfs_mft_no_t owner_frs;      /* Secondary claimant to relocate */
+    ntfs_mft_no_t owner_frs;      /* Secondary claimant FRS (base or extension) */
+    ntfs_mft_no_t base_frs;       /* Immutable base FRS captured in Pass 1B */
     uint32_t      attr_type;
     uint8_t       attr_name_len;
     uint8_t       attr_name[512];

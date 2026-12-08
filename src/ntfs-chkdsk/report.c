@@ -27,6 +27,31 @@ ntfs_err_t chkdsk_bitmap_init(chkdsk_bitmap_t *bm, uint64_t nbits) {
     return NTFS_OK;
 }
 
+ntfs_err_t chkdsk_bitmap_grow(chkdsk_bitmap_t *bm, uint64_t new_nbits) {
+    if (bm == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    if (new_nbits <= bm->nbits) {
+        return NTFS_OK;
+    }
+    uint64_t new_nbytes_u64 = (new_nbits + 7ULL) / 8ULL;
+    if (new_nbytes_u64 > SIZE_MAX) {
+        return NTFS_ERR_NOMEM;
+    }
+    size_t new_nbytes = (size_t)new_nbytes_u64;
+    if (new_nbytes > bm->nbytes) {
+        uint8_t *tmp = (uint8_t *)realloc(bm->bits, new_nbytes);
+        if (tmp == NULL) {
+            return NTFS_ERR_NOMEM;
+        }
+        memset(tmp + bm->nbytes, 0, new_nbytes - bm->nbytes);
+        bm->bits = tmp;
+        bm->nbytes = new_nbytes;
+    }
+    bm->nbits = new_nbits;
+    return NTFS_OK;
+}
+
 void chkdsk_bitmap_free(chkdsk_bitmap_t *bm) {
     if (bm == NULL) {
         return;
@@ -107,6 +132,8 @@ void chkdsk_add_finding(chkdsk_ctx_t *ctx, int stage, chkdsk_severity_t sev,
         ctx->errors_found = true;
         if (fixed) {
             ctx->errors_fixed = true;
+        } else if (ctx->opts.fix) {
+            ctx->unfixable_errors = true;
         }
         break;
     case CHKDSK_SEV_FATAL:

@@ -429,6 +429,34 @@ static bool get_primary_fn(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     return found;
 }
 
+/* Delete ALL $FILE_NAME aliases of `child_no` pointing to `parent_no` from `parent_no`'s $I30 */
+static void delete_all_fn_from_parent(ntfs_volume_t *vol, ntfs_mft_no_t parent_no,
+                                      ntfs_mft_no_t child_no) {
+    uint32_t frs_size = vol->boot.mft_record_size;
+    uint8_t *frs = (uint8_t *)malloc(frs_size);
+    if (frs == NULL) {
+        return;
+    }
+    if (ntfs_mft_read_record(vol, child_no, frs) == NTFS_OK) {
+        ntfs_attr_iter_t it;
+        if (ntfs_attr_iter_init(frs, frs_size, &it) == NTFS_OK) {
+            ntfs_attr_hdr_t ah;
+            size_t aoff = 0;
+            while (ntfs_attr_iter_next(&it, &ah, &aoff) == NTFS_OK) {
+                if (ah.type == NTFS_AT_FILE_NAME && !ah.non_resident) {
+                    ntfs_file_name_t fn;
+                    if (ntfs_file_name_parse(frs + aoff + ah.value_offset, ah.value_length, &fn) == NTFS_OK &&
+                        NTFS_MFT_NO(fn.parent_dir) == parent_no) {
+                        (void)ntfs_dir_delete(vol, parent_no, fn.name_utf16le, fn.name_len, true);
+                        (void)ntfs_dir_delete(vol, parent_no, fn.name_utf16le, fn.name_len, false);
+                    }
+                }
+            }
+        }
+    }
+    free(frs);
+}
+
 /* ==========================================================================
  * Directory Cycle Detection & Breaking (3-color DFS/path walk)
  * ========================================================================== */
@@ -489,10 +517,7 @@ static void detect_and_break_cycles(chkdsk_ctx_t *ctx) {
                 /* Self-loop on non-root directory */
                 bool fixed = false;
                 if (ctx->opts.fix) {
-                    ntfs_file_name_t fn;
-                    if (get_primary_fn(ctx->vol, cur, &fn, NULL)) {
-                        (void)ntfs_dir_delete(ctx->vol, p, fn.name_utf16le, fn.name_len, false);
-                    }
+                    delete_all_fn_from_parent(ctx->vol, p, cur);
                     fixed = true;
                 }
                 ctx->frs_info[cur].indexed = false; /* Recover subtree into \found.XXX */
@@ -511,10 +536,7 @@ static void detect_and_break_cycles(chkdsk_ctx_t *ctx) {
             ntfs_mft_no_t p = parent[cur];
             bool fixed = false;
             if (ctx->opts.fix) {
-                ntfs_file_name_t fn;
-                if (get_primary_fn(ctx->vol, cur, &fn, NULL)) {
-                    (void)ntfs_dir_delete(ctx->vol, p, fn.name_utf16le, fn.name_len, false);
-                }
+                delete_all_fn_from_parent(ctx->vol, p, cur);
                 fixed = true;
             }
             ctx->frs_info[cur].indexed = false; /* Recover cycle root + subtree into \found.XXX */
@@ -567,6 +589,9 @@ static ntfs_err_t ensure_found_dir(chkdsk_ctx_t *ctx, ntfs_mft_no_t *found_mft_n
             if (err == NTFS_OK) {
                 *found_mft_no = new_no;
                 *found_seq = st.seq_no;
+                if (new_no >= ctx->mft_bitmap.nbits) {
+                    (void)chkdsk_bitmap_grow(&ctx->mft_bitmap, new_no + 1ULL);
+                }
                 chkdsk_bitmap_set(&ctx->mft_bitmap, new_no);
                 snprintf(found_name_out, found_name_cap, "%s", name);
                 return NTFS_OK;
@@ -618,13 +643,14 @@ static ntfs_err_t update_frs_fn_and_link(ntfs_volume_t *vol, ntfs_mft_no_t mft_n
     return err;
 }
 
-static void recover_orphans(chkdsk_ctx_t *ctx) {
+static void recover_orphans(chkdsk_ctx_t *ctx, bool only_forced) {
     ntfs_mft_no_t found_dir_no = 0;
     uint16_t found_dir_seq = 0;
     char found_dir_name[32] = {0};
     uint32_t chk_counter = 0;
 
     /* Phase 2a: Reconnect orphans whose original parent directory is valid & rooted */
+    if (!only_forced) {
     for (ntfs_mft_no_t i = NTFS_FIRST_USER_MFT; i < ctx->total_mft_records; i++) {
         chkdsk_frs_info_t *info = &ctx->frs_info[i];
         if (!info->in_use || !info->is_base || info->indexed || info->force_found_xxx) {
@@ -656,6 +682,7 @@ static void recover_orphans(chkdsk_ctx_t *ctx) {
                                (unsigned long long)i, (unsigned long long)pno);
         }
     }
+    }
 
     /* Phase 2b: Move remaining orphans (directories first, then files) to \found.XXX */
     for (int pass = 0; pass < 2; pass++) {
@@ -663,6 +690,9 @@ static void recover_orphans(chkdsk_ctx_t *ctx) {
         for (ntfs_mft_no_t i = NTFS_FIRST_USER_MFT; i < ctx->total_mft_records; i++) {
             chkdsk_frs_info_t *info = &ctx->frs_info[i];
             if (!info->in_use || !info->is_base || info->indexed || info->is_dir != want_dir) {
+                continue;
+            }
+            if (only_forced && !info->force_found_xxx) {
                 continue;
             }
             if (!ctx->opts.fix) {
@@ -815,10 +845,8 @@ ntfs_err_t chkdsk_stage2(chkdsk_ctx_t *ctx) {
     /* 4. Directory cycle detection & breaking (unless /C) */
     detect_and_break_cycles(ctx);
 
-    /* 5. Two-phase orphan recovery (unless /I) */
-    if (!ctx->opts.quick_index) {
-        recover_orphans(ctx);
-    }
+    /* 5. Two-phase orphan recovery (under /I, still recover cycle-broken force_found_xxx dirs) */
+    recover_orphans(ctx, ctx->opts.quick_index);
 
     chkdsk_report_progress(ctx, "  %llu index entries processed.",
                            (unsigned long long)ctx->stat_indexes_count);

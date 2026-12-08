@@ -357,6 +357,21 @@ ntfs_err_t chkdsk_stage3(chkdsk_ctx_t *ctx) {
         for (size_t i = 0; i < tbl.count; i++) {
             uint32_t sid = tbl.entries[i].hdr.security_id;
             if (chkdsk_secid_get_ref(ctx, sid) == 0ULL) {
+                if (ctx->opts.fix) {
+                    uint8_t sii_key[4];
+                    ntfs_put_le32(sii_key, sid);
+                    (void)ntfs_view_index_delete(ctx->vol, NTFS_MFT_SECURE,
+                                                 k_sii_utf16le, 4u,
+                                                 NTFS_COLLATION_NTOFS_ULONG,
+                                                 sii_key, sizeof(sii_key));
+                    uint8_t sdh_key[8];
+                    ntfs_put_le32(sdh_key + 0, tbl.entries[i].hdr.hash);
+                    ntfs_put_le32(sdh_key + 4, sid);
+                    (void)ntfs_view_index_delete(ctx->vol, NTFS_MFT_SECURE,
+                                                 k_sdh_utf16le, 4u,
+                                                 NTFS_COLLATION_NTOFS_SECURITY_HASH,
+                                                 sdh_key, sizeof(sdh_key));
+                }
                 free(tbl.entries[i].sd_bytes);
                 ctx->stat_sd_cleaned++;
                 need_rewrite_sds = true;

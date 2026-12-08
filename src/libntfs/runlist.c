@@ -276,14 +276,15 @@ ntfs_err_t ntfs_runlist_vcn_to_lcn(ntfs_runlist_t *rl, ntfs_vcn_t vcn,
         return NTFS_ERR_NOENT;
     }
 
-    /* Fast path: O(1) sequential hint */
+    /* Fast path: O(1) sequential hint (atomic for MT shared runlists) */
     size_t idx = SIZE_MAX;
-    if (rl->last_hint < rl->count) {
-        if (run_contains_vcn(&rl->runs[rl->last_hint], vcn)) {
-            idx = rl->last_hint;
-        } else if (rl->last_hint + 1u < rl->count &&
-                   run_contains_vcn(&rl->runs[rl->last_hint + 1u], vcn)) {
-            idx = rl->last_hint + 1u;
+    size_t hint = __atomic_load_n(&rl->last_hint, __ATOMIC_RELAXED);
+    if (hint < rl->count) {
+        if (run_contains_vcn(&rl->runs[hint], vcn)) {
+            idx = hint;
+        } else if (hint + 1u < rl->count &&
+                   run_contains_vcn(&rl->runs[hint + 1u], vcn)) {
+            idx = hint + 1u;
         }
     }
 
@@ -316,7 +317,7 @@ ntfs_err_t ntfs_runlist_vcn_to_lcn(ntfs_runlist_t *rl, ntfs_vcn_t vcn,
     if (out_contig != NULL) {
         *out_contig = r->len - delta;
     }
-    rl->last_hint = idx;
+    __atomic_store_n(&rl->last_hint, idx, __ATOMIC_RELAXED);
     return NTFS_OK;
 }
 
@@ -347,8 +348,8 @@ ntfs_err_t ntfs_runlist_truncate(ntfs_runlist_t *rl, uint64_t new_total_clusters
     }
 
     rl->count = keep;
-    if (rl->last_hint >= rl->count) {
-        rl->last_hint = 0;
+    if (__atomic_load_n(&rl->last_hint, __ATOMIC_RELAXED) >= rl->count) {
+        __atomic_store_n(&rl->last_hint, 0u, __ATOMIC_RELAXED);
     }
     return NTFS_OK;
 }

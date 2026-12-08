@@ -118,6 +118,9 @@ struct ntfs_volume {
     pthread_rwlock_t   vol_rwlock;
     pthread_mutex_t    mft_alloc_lock;
     pthread_mutex_t    secure_lock;
+    pthread_mutex_t    extend_lock;        /* Serializes $Extend metadata ($Reparse/$ObjId/$Quota/$UsnJrnl) */
+    pthread_rwlock_t   mft_runlist_lock;   /* Protects mft_runlist / mft_data_size / mft_record_count */
+    pthread_mutex_t    dir_op_locks[64];   /* Sharded by (dir_mft_no & 63) for $I30 updates */
 
     /* Runtime state */
     bool               is_dirty;

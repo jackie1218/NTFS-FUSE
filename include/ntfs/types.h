@@ -81,10 +81,25 @@ static inline struct timespec ntfs_time_to_timespec(ntfs_time_t ft) {
 }
 
 static inline ntfs_time_t ntfs_timespec_to_time(struct timespec ts) {
-    int64_t ticks = (int64_t)ts.tv_sec * (int64_t)NTFS_TICKS_PER_SEC
-                  + (int64_t)(ts.tv_nsec / 100L)
-                  + (int64_t)NTFS_EPOCH_OFFSET_100NS;
-    return (ticks < 0) ? 0ULL : (ntfs_time_t)ticks;
+    /* Clamp to [1601-01-01T00:00:00Z, INT64_MAX FILETIME (~year 30828)] to prevent signed overflow UB. */
+    const int64_t min_sec = -11644473600LL;
+    const int64_t max_sec =  910692730085LL;
+    int64_t sec = (int64_t)ts.tv_sec;
+    long nsec = ts.tv_nsec;
+
+    if (nsec < 0) {
+        nsec = 0;
+    } else if (nsec >= 1000000000L) {
+        nsec = 999999999L;
+    }
+    if (sec < min_sec) {
+        return 0ULL;
+    }
+    if (sec >= max_sec) {
+        return (ntfs_time_t)INT64_MAX;
+    }
+    uint64_t rel_sec = (uint64_t)(sec - min_sec);
+    return rel_sec * NTFS_TICKS_PER_SEC + (uint64_t)(nsec / 100L);
 }
 
 /* ==========================================================================

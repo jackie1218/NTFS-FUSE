@@ -157,7 +157,12 @@ static void test_lznt1_and_wof(void) {
     uint8_t *src = (uint8_t *)malloc(cu_size);
     uint8_t *comp = (uint8_t *)malloc(cu_size + 4096u);
     uint8_t *decomp = (uint8_t *)malloc(cu_size);
-    TEST_REQUIRE(src != NULL && comp != NULL && decomp != NULL);
+    if (!src || !comp || !decomp) {
+        free(decomp);
+        free(comp);
+        free(src);
+        TEST_REQUIRE(false);
+    }
 
     /* Case A: Highly compressible pattern */
     for (size_t i = 0; i < cu_size; ++i) {

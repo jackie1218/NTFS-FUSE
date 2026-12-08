@@ -689,12 +689,34 @@ ntfs_err_t ntfs_alloc_clusters(ntfs_alloc_t *alloc, uint64_t count,
         goto rollback;
     }
 
+    /* Reserve out_rl upfront so commit cannot partially fail */
+    ntfs_err_t rerr = ntfs_runlist_reserve(out_rl, out_rl->count + temp.count);
+    if (rerr != NTFS_OK) {
+        for (size_t i = 0; i < temp.count; ++i) {
+            if (temp.runs[i].lcn != NTFS_LCN_HOLE && temp.runs[i].lcn >= 0) {
+                mark_range_locked(alloc, (uint64_t)temp.runs[i].lcn, temp.runs[i].len, false);
+            }
+        }
+        ntfs_runlist_free(&temp);
+        pthread_mutex_unlock(&alloc->lock);
+        return rerr;
+    }
+
     /* Commit temp runs into out_rl */
+    size_t orig_count = out_rl->count;
     for (size_t i = 0; i < temp.count; ++i) {
         ntfs_err_t err = ntfs_runlist_append(out_rl, temp.runs[i].vcn,
                                              temp.runs[i].lcn, temp.runs[i].len);
         if (err != NTFS_OK) {
-            goto rollback;
+            out_rl->count = orig_count;
+            for (size_t j = 0; j < temp.count; ++j) {
+                if (temp.runs[j].lcn != NTFS_LCN_HOLE && temp.runs[j].lcn >= 0) {
+                    mark_range_locked(alloc, (uint64_t)temp.runs[j].lcn, temp.runs[j].len, false);
+                }
+            }
+            ntfs_runlist_free(&temp);
+            pthread_mutex_unlock(&alloc->lock);
+            return err;
         }
     }
 
@@ -799,7 +821,11 @@ uint64_t ntfs_alloc_free_clusters(const ntfs_alloc_t *alloc) {
     if (alloc == NULL) {
         return 0;
     }
-    return alloc->free_clusters;
+    pthread_mutex_t *mtx = (pthread_mutex_t *)&alloc->lock;
+    pthread_mutex_lock(mtx);
+    uint64_t v = alloc->free_clusters;
+    pthread_mutex_unlock(mtx);
+    return v;
 }
 
 void ntfs_alloc_mft_zone(const ntfs_alloc_t *alloc,
@@ -813,12 +839,15 @@ void ntfs_alloc_mft_zone(const ntfs_alloc_t *alloc,
         }
         return;
     }
+    pthread_mutex_t *mtx = (pthread_mutex_t *)&alloc->lock;
+    pthread_mutex_lock(mtx);
     if (out_start != NULL) {
         *out_start = alloc->mft_zone_start;
     }
     if (out_end != NULL) {
         *out_end = alloc->mft_zone_end;
     }
+    pthread_mutex_unlock(mtx);
 }
 
 /* ==========================================================================
@@ -1006,10 +1035,12 @@ ntfs_err_t ntfs_mft_expand(ntfs_volume_t *vol, uint64_t min_records) {
             err = ntfs_mft_write_record(vol, NTFS_MFT_MFT, mft0);
         }
         if (err == NTFS_OK) {
+            pthread_rwlock_wrlock(&vol->mft_runlist_lock);
             ntfs_runlist_free(&vol->mft_runlist);
             vol->mft_runlist      = merged;
             vol->mft_data_size    = new_data_size;
             vol->mft_record_count += actual_recs;
+            pthread_rwlock_unlock(&vol->mft_runlist_lock);
         } else {
             ntfs_runlist_free(&merged);
         }

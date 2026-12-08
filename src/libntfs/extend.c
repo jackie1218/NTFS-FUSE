@@ -83,10 +83,12 @@ ntfs_err_t ntfs_extend_reparse_insert(ntfs_volume_t *vol, uint32_t tag,
     ntfs_put_le32(key + 0x00, tag);
     ntfs_put_le64(key + 0x04, mft_ref);
 
+    pthread_mutex_lock(&vol->extend_lock);
     ntfs_err_t err = ntfs_view_index_insert(vol, vol->extend_reparse_mft,
                                             NTFS_IDX_R, 2u,
                                             NTFS_COLLATION_NTOFS_ULONGS,
                                             key, sizeof(key), NULL, 0u);
+    pthread_mutex_unlock(&vol->extend_lock);
     return (err == NTFS_ERR_EXIST) ? NTFS_OK : err;
 }
 
@@ -106,10 +108,12 @@ ntfs_err_t ntfs_extend_reparse_delete(ntfs_volume_t *vol, uint32_t tag,
     ntfs_put_le32(key + 0x00, tag);
     ntfs_put_le64(key + 0x04, mft_ref);
 
+    pthread_mutex_lock(&vol->extend_lock);
     ntfs_err_t err = ntfs_view_index_delete(vol, vol->extend_reparse_mft,
                                             NTFS_IDX_R, 2u,
                                             NTFS_COLLATION_NTOFS_ULONGS,
                                             key, sizeof(key));
+    pthread_mutex_unlock(&vol->extend_lock);
     return (err == NTFS_ERR_NOENT) ? NTFS_OK : err;
 }
 
@@ -128,10 +132,12 @@ ntfs_err_t ntfs_extend_objid_delete(ntfs_volume_t *vol, const uint8_t object_id[
         return NTFS_OK;
     }
 
+    pthread_mutex_lock(&vol->extend_lock);
     ntfs_err_t err = ntfs_view_index_delete(vol, vol->extend_objid_mft,
                                             NTFS_IDX_O, 2u,
                                             NTFS_COLLATION_NTOFS_ULONGS,
                                             object_id, 16u);
+    pthread_mutex_unlock(&vol->extend_lock);
     return (err == NTFS_ERR_NOENT) ? NTFS_OK : err;
 }
 
@@ -150,29 +156,37 @@ ntfs_err_t ntfs_extend_quota_mark_out_of_date(ntfs_volume_t *vol) {
     uint8_t key[4];
     ntfs_put_le32(key, 1u); /* Default quota record owner_id == 1 */
 
+    uint8_t orig_qdata[256];
     uint8_t qdata[256];
     size_t  qlen = 0;
+
+    pthread_mutex_lock(&vol->extend_lock);
     ntfs_err_t err = ntfs_view_index_lookup(vol, vol->extend_quota_mft,
                                             NTFS_IDX_Q, 2u,
                                             NTFS_COLLATION_NTOFS_ULONG,
                                             key, sizeof(key),
                                             qdata, sizeof(qdata), &qlen);
     if (err == NTFS_ERR_NOENT) {
+        pthread_mutex_unlock(&vol->extend_lock);
         return NTFS_OK;
     }
     if (err != NTFS_OK) {
+        pthread_mutex_unlock(&vol->extend_lock);
         return err;
     }
-    if (qlen < 8u) {
+    if (qlen < 8u || qlen > sizeof(orig_qdata)) {
+        pthread_mutex_unlock(&vol->extend_lock);
         return NTFS_ERR_CORRUPT;
     }
 
     uint32_t flags = ntfs_le32(qdata + 0x04);
     if ((flags & NTFS_QUOTA_FLAG_TRACKING_ENABLED) == 0u ||
         (flags & NTFS_QUOTA_FLAG_OUT_OF_DATE) != 0u) {
+        pthread_mutex_unlock(&vol->extend_lock);
         return NTFS_OK;
     }
 
+    memcpy(orig_qdata, qdata, qlen);
     flags |= NTFS_QUOTA_FLAG_OUT_OF_DATE;
     ntfs_put_le32(qdata + 0x04, flags);
 
@@ -181,14 +195,25 @@ ntfs_err_t ntfs_extend_quota_mark_out_of_date(ntfs_volume_t *vol) {
                                  NTFS_COLLATION_NTOFS_ULONG,
                                  key, sizeof(key));
     if (err != NTFS_OK) {
+        pthread_mutex_unlock(&vol->extend_lock);
         return err;
     }
 
-    return ntfs_view_index_insert(vol, vol->extend_quota_mft,
-                                  NTFS_IDX_Q, 2u,
-                                  NTFS_COLLATION_NTOFS_ULONG,
-                                  key, sizeof(key),
-                                  qdata, qlen);
+    err = ntfs_view_index_insert(vol, vol->extend_quota_mft,
+                                 NTFS_IDX_Q, 2u,
+                                 NTFS_COLLATION_NTOFS_ULONG,
+                                 key, sizeof(key),
+                                 qdata, qlen);
+    if (err != NTFS_OK) {
+        /* Best-effort restore of original quota record */
+        (void)ntfs_view_index_insert(vol, vol->extend_quota_mft,
+                                     NTFS_IDX_Q, 2u,
+                                     NTFS_COLLATION_NTOFS_ULONG,
+                                     key, sizeof(key),
+                                     orig_qdata, qlen);
+    }
+    pthread_mutex_unlock(&vol->extend_lock);
+    return err;
 }
 
 /* ==========================================================================
@@ -252,16 +277,20 @@ ntfs_err_t ntfs_usn_append_v2(ntfs_volume_t *vol, ntfs_mft_ref_t file_ref,
         return NTFS_OK;
     }
 
+    pthread_mutex_lock(&vol->extend_lock);
+
     ntfs_attr_handle_t j_attr;
     ntfs_err_t err = ntfs_attr_open(vol, vol->extend_usnjrnl_mft, NTFS_AT_DATA,
                                     NTFS_STR_J, 2u, &j_attr);
     if (err == NTFS_ERR_NOENT) {
+        pthread_mutex_unlock(&vol->extend_lock);
         if (out_usn) {
             *out_usn = 0;
         }
         return NTFS_OK;
     }
     if (err != NTFS_OK) {
+        pthread_mutex_unlock(&vol->extend_lock);
         return err;
     }
 
@@ -269,6 +298,7 @@ ntfs_err_t ntfs_usn_append_v2(ntfs_volume_t *vol, ntfs_mft_ref_t file_ref,
     size_t rec_len    = NTFS_ALIGN8(60u + name_bytes);
     if (rec_len > NTFS_USN_PAGE_SIZE) {
         ntfs_attr_close(&j_attr);
+        pthread_mutex_unlock(&vol->extend_lock);
         return NTFS_ERR_NAMETOOLONG;
     }
 
@@ -279,6 +309,7 @@ ntfs_err_t ntfs_usn_append_v2(ntfs_volume_t *vol, ntfs_mft_ref_t file_ref,
         uint8_t *zeros = (uint8_t *)calloc(1u, (size_t)page_rem);
         if (!zeros) {
             ntfs_attr_close(&j_attr);
+            pthread_mutex_unlock(&vol->extend_lock);
             return NTFS_ERR_NOMEM;
         }
         size_t nw = 0;
@@ -286,6 +317,7 @@ ntfs_err_t ntfs_usn_append_v2(ntfs_volume_t *vol, ntfs_mft_ref_t file_ref,
         free(zeros);
         if (err != NTFS_OK) {
             ntfs_attr_close(&j_attr);
+            pthread_mutex_unlock(&vol->extend_lock);
             return err;
         }
         usn += page_rem;
@@ -294,6 +326,7 @@ ntfs_err_t ntfs_usn_append_v2(ntfs_volume_t *vol, ntfs_mft_ref_t file_ref,
     uint8_t *rec = (uint8_t *)calloc(1u, rec_len);
     if (!rec) {
         ntfs_attr_close(&j_attr);
+        pthread_mutex_unlock(&vol->extend_lock);
         return NTFS_ERR_NOMEM;
     }
 
@@ -323,6 +356,7 @@ ntfs_err_t ntfs_usn_append_v2(ntfs_volume_t *vol, ntfs_mft_ref_t file_ref,
     err = ntfs_attr_pwrite(&j_attr, rec, rec_len, usn, &nw);
     free(rec);
     ntfs_attr_close(&j_attr);
+    pthread_mutex_unlock(&vol->extend_lock);
 
     if (err == NTFS_OK && out_usn) {
         *out_usn = usn;

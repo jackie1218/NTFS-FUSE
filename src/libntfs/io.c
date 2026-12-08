@@ -913,7 +913,7 @@ ntfs_err_t ntfs_io_pread(ntfs_io_t *io, void *buf, size_t len, uint64_t offset) 
     }
     ntfs_err_t err = io->ops->pread(io, buf, len, offset);
     if (err == NTFS_OK) {
-        io->bytes_read += (uint64_t)len;
+        __atomic_fetch_add(&io->bytes_read, (uint64_t)len, __ATOMIC_RELAXED);
     }
     return err;
 }
@@ -933,7 +933,7 @@ ntfs_err_t ntfs_io_pwrite(ntfs_io_t *io, const void *buf, size_t len, uint64_t o
     }
     ntfs_err_t err = io->ops->pwrite(io, buf, len, offset);
     if (err == NTFS_OK) {
-        io->bytes_written += (uint64_t)len;
+        __atomic_fetch_add(&io->bytes_written, (uint64_t)len, __ATOMIC_RELAXED);
     }
     return err;
 }

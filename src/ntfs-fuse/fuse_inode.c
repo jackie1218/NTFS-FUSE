@@ -263,6 +263,53 @@ void ntfs_inode_unlock_pair(ntfs_fuse_inode_t *a, ntfs_fuse_inode_t *b) {
     }
 }
 
+void ntfs_inode_update_meta(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode,
+                            uint64_t size, struct timespec mtime) {
+    if (tbl == NULL || inode == NULL) {
+        return;
+    }
+    size_t sidx = inode_shard_idx(inode->ino);
+    pthread_mutex_lock(&tbl->shards[sidx].lock);
+    inode->cached_size     = size;
+    inode->cached_mtime    = mtime;
+    inode->has_cached_meta = true;
+    pthread_mutex_unlock(&tbl->shards[sidx].lock);
+}
+
+void ntfs_inode_invalidate_meta(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode) {
+    if (tbl == NULL || inode == NULL) {
+        return;
+    }
+    size_t sidx = inode_shard_idx(inode->ino);
+    pthread_mutex_lock(&tbl->shards[sidx].lock);
+    inode->has_cached_meta = false;
+    pthread_mutex_unlock(&tbl->shards[sidx].lock);
+}
+
+bool ntfs_inode_check_and_update_meta(ntfs_inode_table_t *tbl,
+                                      ntfs_fuse_inode_t *inode,
+                                      uint64_t size, struct timespec mtime,
+                                      bool allow_keep_cache) {
+    if (tbl == NULL || inode == NULL) {
+        return false;
+    }
+    size_t sidx = inode_shard_idx(inode->ino);
+    pthread_mutex_lock(&tbl->shards[sidx].lock);
+    bool keep = false;
+    if (allow_keep_cache &&
+        inode->has_cached_meta &&
+        inode->cached_size == size &&
+        inode->cached_mtime.tv_sec == mtime.tv_sec &&
+        inode->cached_mtime.tv_nsec == mtime.tv_nsec) {
+        keep = true;
+    }
+    inode->cached_size     = size;
+    inode->cached_mtime    = mtime;
+    inode->has_cached_meta = true;
+    pthread_mutex_unlock(&tbl->shards[sidx].lock);
+    return keep;
+}
+
 /* ==========================================================================
  * Open File Handle Table Implementation
  * ========================================================================== */
@@ -348,6 +395,7 @@ ntfs_err_t ntfs_fh_open(ntfs_fh_table_t *fh_tbl, ntfs_inode_table_t *ino_tbl,
     fh->ino        = inode->ino;
     fh->mft_no     = inode->mft_no;
     fh->inode      = inode;
+    fh->refcount   = 1u; /* Owned by table until ntfs_fh_close() */
     fh->open_flags = open_flags;
     fh->is_dir     = is_dir;
     fh->dirty      = false;
@@ -372,53 +420,10 @@ ntfs_err_t ntfs_fh_open(ntfs_fh_table_t *fh_tbl, ntfs_inode_table_t *ino_tbl,
     return NTFS_OK;
 }
 
-ntfs_fh_t *ntfs_fh_lookup(ntfs_fh_table_t *fh_tbl, uint64_t fh_id) {
-    if (fh_tbl == NULL || fh_id == 0) {
-        return NULL;
-    }
-    size_t sidx = fh_shard_idx(fh_id);
-    size_t bidx = fh_bucket_idx(fh_id);
-    ntfs_fh_shard_t *shard = &fh_tbl->shards[sidx];
-
-    pthread_mutex_lock(&shard->lock);
-    ntfs_fh_t *found = NULL;
-    for (ntfs_fh_t *cur = shard->buckets[bidx]; cur != NULL; cur = cur->next) {
-        if (cur->fh_id == fh_id) {
-            found = cur;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&shard->lock);
-    return found;
-}
-
-void ntfs_fh_close(ntfs_fh_table_t *fh_tbl, ntfs_inode_table_t *ino_tbl, uint64_t fh_id) {
-    if (fh_tbl == NULL || fh_id == 0) {
-        return;
-    }
-    size_t sidx = fh_shard_idx(fh_id);
-    size_t bidx = fh_bucket_idx(fh_id);
-    ntfs_fh_shard_t *shard = &fh_tbl->shards[sidx];
-
-    ntfs_fh_t *target = NULL;
-    pthread_mutex_lock(&shard->lock);
-    ntfs_fh_t **pp = &shard->buckets[bidx];
-    while (*pp != NULL) {
-        if ((*pp)->fh_id == fh_id) {
-            target = *pp;
-            *pp = target->next;
-            target->next = NULL;
-            atomic_fetch_sub_explicit(&fh_tbl->open_handles, 1u, memory_order_relaxed);
-            break;
-        }
-        pp = &(*pp)->next;
-    }
-    pthread_mutex_unlock(&shard->lock);
-
+static void fh_destroy_unlocked(ntfs_inode_table_t *ino_tbl, ntfs_fh_t *target) {
     if (target == NULL) {
         return;
     }
-
     if (ino_tbl != NULL && target->inode != NULL) {
         fuse_ino_t ino = target->inode->ino;
         size_t isidx = inode_shard_idx(ino);
@@ -436,4 +441,83 @@ void ntfs_fh_close(ntfs_fh_table_t *fh_tbl, ntfs_inode_table_t *ino_tbl, uint64_
 
     pthread_mutex_destroy(&target->lock);
     free(target);
+}
+
+ntfs_fh_t *ntfs_fh_get(ntfs_fh_table_t *fh_tbl, uint64_t fh_id) {
+    if (fh_tbl == NULL || fh_id == 0) {
+        return NULL;
+    }
+    size_t sidx = fh_shard_idx(fh_id);
+    size_t bidx = fh_bucket_idx(fh_id);
+    ntfs_fh_shard_t *shard = &fh_tbl->shards[sidx];
+
+    pthread_mutex_lock(&shard->lock);
+    ntfs_fh_t *found = NULL;
+    for (ntfs_fh_t *cur = shard->buckets[bidx]; cur != NULL; cur = cur->next) {
+        if (cur->fh_id == fh_id) {
+            cur->refcount++;
+            found = cur;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&shard->lock);
+    return found;
+}
+
+void ntfs_fh_put(ntfs_fh_table_t *fh_tbl, ntfs_inode_table_t *ino_tbl,
+                 ntfs_fh_t *fh) {
+    if (fh_tbl == NULL || fh == NULL) {
+        return;
+    }
+    size_t sidx = fh_shard_idx(fh->fh_id);
+    ntfs_fh_shard_t *shard = &fh_tbl->shards[sidx];
+
+    bool should_free = false;
+    pthread_mutex_lock(&shard->lock);
+    if (fh->refcount > 0u) {
+        fh->refcount--;
+    }
+    if (fh->refcount == 0u) {
+        should_free = true;
+    }
+    pthread_mutex_unlock(&shard->lock);
+
+    if (should_free) {
+        fh_destroy_unlocked(ino_tbl, fh);
+    }
+}
+
+void ntfs_fh_close(ntfs_fh_table_t *fh_tbl, ntfs_inode_table_t *ino_tbl, uint64_t fh_id) {
+    if (fh_tbl == NULL || fh_id == 0) {
+        return;
+    }
+    size_t sidx = fh_shard_idx(fh_id);
+    size_t bidx = fh_bucket_idx(fh_id);
+    ntfs_fh_shard_t *shard = &fh_tbl->shards[sidx];
+
+    ntfs_fh_t *target = NULL;
+    bool should_free = false;
+    pthread_mutex_lock(&shard->lock);
+    ntfs_fh_t **pp = &shard->buckets[bidx];
+    while (*pp != NULL) {
+        if ((*pp)->fh_id == fh_id) {
+            target = *pp;
+            *pp = target->next;
+            target->next = NULL;
+            atomic_fetch_sub_explicit(&fh_tbl->open_handles, 1u, memory_order_relaxed);
+            if (target->refcount > 0u) {
+                target->refcount--;
+            }
+            if (target->refcount == 0u) {
+                should_free = true;
+            }
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&shard->lock);
+
+    if (should_free) {
+        fh_destroy_unlocked(ino_tbl, target);
+    }
 }

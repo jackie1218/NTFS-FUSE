@@ -134,6 +134,15 @@ static inline void ntfs_inode_unlock(ntfs_fuse_inode_t *inode) {
 void ntfs_inode_wrlock_pair(ntfs_fuse_inode_t *a, ntfs_fuse_inode_t *b);
 void ntfs_inode_unlock_pair(ntfs_fuse_inode_t *a, ntfs_fuse_inode_t *b);
 
+/* Thread-safe metadata cache helpers (synchronized under inode shard lock). */
+void ntfs_inode_update_meta(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode,
+                            uint64_t size, struct timespec mtime);
+void ntfs_inode_invalidate_meta(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode);
+bool ntfs_inode_check_and_update_meta(ntfs_inode_table_t *tbl,
+                                      ntfs_fuse_inode_t *inode,
+                                      uint64_t size, struct timespec mtime,
+                                      bool allow_keep_cache);
+
 /* ==========================================================================
  * Open File / Directory Handle Table (ntfs_fh_t)
  * ========================================================================== */
@@ -145,6 +154,7 @@ typedef struct ntfs_fh {
     fuse_ino_t               ino;
     ntfs_mft_no_t            mft_no;
     ntfs_fuse_inode_t       *inode;
+    uint32_t                 refcount; /* Protected by owning fh shard lock */
     int                      open_flags;
     bool                     is_dir;
     bool                     dirty;
@@ -171,10 +181,17 @@ ntfs_err_t ntfs_fh_open(ntfs_fh_table_t *fh_tbl, ntfs_inode_table_t *ino_tbl,
                         ntfs_fuse_inode_t *inode, int open_flags, bool is_dir,
                         ntfs_fh_t **out_fh);
 
-/* Lookup an open handle by fh_id (returns NULL if invalid). */
-ntfs_fh_t *ntfs_fh_lookup(ntfs_fh_table_t *fh_tbl, uint64_t fh_id);
+/*
+ * Lookup an open handle by fh_id and increment its refcount (returns NULL if invalid).
+ * Caller MUST call ntfs_fh_put() when finished using the handle.
+ */
+ntfs_fh_t *ntfs_fh_get(ntfs_fh_table_t *fh_tbl, uint64_t fh_id);
 
-/* Close and free an open handle (decrements inode->open_count, may reclaim inode). */
+/* Drop a reference acquired via ntfs_fh_get(); frees handle if refcount reaches 0. */
+void       ntfs_fh_put(ntfs_fh_table_t *fh_tbl, ntfs_inode_table_t *ino_tbl,
+                       ntfs_fh_t *fh);
+
+/* Unlink handle from table and drop table reference (frees when last ref drops). */
 void       ntfs_fh_close(ntfs_fh_table_t *fh_tbl, ntfs_inode_table_t *ino_tbl,
                          uint64_t fh_id);
 

@@ -199,7 +199,16 @@ static ntfs_err_t mft_rw_raw(ntfs_volume_t *vol, ntfs_runlist_t *rl,
         return NTFS_ERR_OVERFLOW;
     }
 
-    if (rl == NULL || rl->count == 0u) {
+    bool lock_mft_rl = (rl == &vol->mft_runlist);
+    if (lock_mft_rl) {
+        pthread_rwlock_rdlock(&vol->mft_runlist_lock);
+    }
+    bool use_fallback = (rl == NULL || rl->count == 0u);
+    if (lock_mft_rl) {
+        pthread_rwlock_unlock(&vol->mft_runlist_lock);
+    }
+
+    if (use_fallback) {
         /* Bootstrap fallback: contiguous from fallback_start_lcn */
         uint64_t base_off = 0;
         uint64_t disk_off = 0;
@@ -219,7 +228,13 @@ static ntfs_err_t mft_rw_raw(ntfs_volume_t *vol, ntfs_runlist_t *rl,
 
         ntfs_lcn_t lcn = NTFS_LCN_HOLE;
         uint64_t contig = 0;
+        if (lock_mft_rl) {
+            pthread_rwlock_rdlock(&vol->mft_runlist_lock);
+        }
         ntfs_err_t err = ntfs_runlist_vcn_to_lcn(rl, vcn, &lcn, &contig);
+        if (lock_mft_rl) {
+            pthread_rwlock_unlock(&vol->mft_runlist_lock);
+        }
         if (err != NTFS_OK) {
             return err;
         }
@@ -337,16 +352,21 @@ ntfs_err_t ntfs_mft_write_record(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         }
     }
 
-    free(copy);
-
     if (vol->mft_cache != NULL) {
+        /* Unfixup copy so the cached record retains the newly incremented USN */
+        const uint8_t *cache_src = buf;
+        if (ntfs_usa_unfixup(copy, frs_size, NTFS_MFT_HDR_MIN_SIZE, NULL) == NTFS_OK) {
+            cache_src = copy;
+        }
         ntfs_mft_hdr_t hdr;
         ntfs_lsn_t lsn = 0;
-        if (ntfs_mft_parse_hdr(buf, frs_size, &hdr) == NTFS_OK) {
+        if (ntfs_mft_parse_hdr(cache_src, frs_size, &hdr) == NTFS_OK) {
             lsn = hdr.lsn;
         }
-        (void)ntfs_mft_cache_put(vol->mft_cache, mft_no, buf, false, lsn);
+        (void)ntfs_mft_cache_put(vol->mft_cache, mft_no, cache_src, false, lsn);
     }
+
+    free(copy);
     return NTFS_OK;
 }
 
@@ -472,6 +492,10 @@ ntfs_err_t ntfs_mft_alloc_record(ntfs_volume_t *vol, uint16_t flags,
     uint32_t frs_size = vol->boot.mft_record_size;
     uint8_t *rec = (uint8_t *)malloc(frs_size);
     if (rec == NULL) {
+        if (ntfs_attr_open(vol, NTFS_MFT_MFT, NTFS_AT_BITMAP, NULL, 0u, &bmp) == NTFS_OK) {
+            (void)set_mft_bitmap_bit(&bmp, mft_no, false);
+            ntfs_attr_close(&bmp);
+        }
         pthread_mutex_unlock(&vol->mft_alloc_lock);
         return NTFS_ERR_NOMEM;
     }
@@ -498,6 +522,12 @@ ntfs_err_t ntfs_mft_alloc_record(ntfs_volume_t *vol, uint16_t flags,
         }
         if (out_buf != NULL) {
             memcpy(out_buf, rec, frs_size);
+        }
+    } else {
+        /* Roll back $MFT:$BITMAP bit on init/write failure */
+        if (ntfs_attr_open(vol, NTFS_MFT_MFT, NTFS_AT_BITMAP, NULL, 0u, &bmp) == NTFS_OK) {
+            (void)set_mft_bitmap_bit(&bmp, mft_no, false);
+            ntfs_attr_close(&bmp);
         }
     }
 

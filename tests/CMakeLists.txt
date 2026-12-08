@@ -30,6 +30,21 @@ endfunction()
 ntfs_add_unit_test(test_core      unit/test_core.c      unit.core)
 ntfs_add_unit_test(test_index_sec unit/test_index_sec.c unit.index_sec)
 ntfs_add_unit_test(test_runtime   unit/test_runtime.c   unit.runtime)
+ntfs_add_unit_test(test_audit_reg unit/test_audit_regressions.c unit.audit_reg)
+
+# Deterministic mutation fuzzer (libntfs + ntfs-chkdsk under ASan+UBSan)
+add_executable(test_fuzz unit/test_fuzz.c)
+target_link_libraries(test_fuzz PRIVATE
+    ntfs_test_common
+    ntfs::libntfs
+    ntfs_compile_opts
+)
+if(TARGET ntfs-chkdsk)
+    add_test(NAME unit.fuzz COMMAND test_fuzz $<TARGET_FILE:ntfs-chkdsk>)
+else()
+    add_test(NAME unit.fuzz COMMAND test_fuzz)
+endif()
+set_tests_properties(unit.fuzz PROPERTIES LABELS "unit;fuzz")
 
 # Tier 3: ntfs-chkdsk Corruption Injection & Repair E2E Suite
 add_executable(ntfs_corrupt chkdsk/ntfs_corrupt.c)
@@ -56,6 +71,13 @@ if(TARGET ntfs-fuse AND TARGET ntfs-chkdsk)
                 $<TARGET_FILE:ntfs-chkdsk>
     )
     set_tests_properties(fuse.live PROPERTIES LABELS "fuse")
+
+    add_test(NAME fuse.stress
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/fuse/test_fuse_stress.sh
+                $<TARGET_FILE:ntfs-fuse>
+                $<TARGET_FILE:ntfs-chkdsk>
+    )
+    set_tests_properties(fuse.stress PROPERTIES LABELS "fuse;stress")
 
     add_test(NAME interop.ntfs3g
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/interop/test_interop.sh

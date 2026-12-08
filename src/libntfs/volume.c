@@ -68,6 +68,7 @@ static ntfs_err_t write_mft_direct(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         return err;
     }
 
+    pthread_rwlock_rdlock(&vol->mft_runlist_lock);
     size_t written = 0;
     while (written < len) {
         uint64_t cur_off = byte_off + written;
@@ -77,6 +78,7 @@ static ntfs_err_t write_mft_direct(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         uint64_t contig  = 0;
         err = ntfs_runlist_vcn_to_lcn(&vol->mft_runlist, vcn, &lcn, &contig);
         if (err != NTFS_OK || lcn == NTFS_LCN_HOLE) {
+            pthread_rwlock_unlock(&vol->mft_runlist_lock);
             free(wcopy);
             return (err == NTFS_OK) ? NTFS_ERR_CORRUPT : err;
         }
@@ -87,11 +89,13 @@ static ntfs_err_t write_mft_direct(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         err = ntfs_io_pwrite(vol->io, wcopy + written, take,
                              (uint64_t)lcn * clus_size + in_clus);
         if (err != NTFS_OK) {
+            pthread_rwlock_unlock(&vol->mft_runlist_lock);
             free(wcopy);
             return err;
         }
         written += take;
     }
+    pthread_rwlock_unlock(&vol->mft_runlist_lock);
 
     /* Synchronously mirror records 0..mftmirr_records-1 to $MFTMirr */
     if (mft_no < vol->boot.mftmirr_records && vol->mftmirr_runlist.count > 0) {
@@ -327,6 +331,11 @@ static void volume_cleanup_partial(ntfs_volume_t *vol) {
     }
     ntfs_runlist_free(&vol->mft_runlist);
     ntfs_runlist_free(&vol->mftmirr_runlist);
+    for (uint32_t i = 0; i < 64u; ++i) {
+        pthread_mutex_destroy(&vol->dir_op_locks[i]);
+    }
+    pthread_rwlock_destroy(&vol->mft_runlist_lock);
+    pthread_mutex_destroy(&vol->extend_lock);
     pthread_mutex_destroy(&vol->secure_lock);
     pthread_mutex_destroy(&vol->mft_alloc_lock);
     pthread_rwlock_destroy(&vol->vol_rwlock);
@@ -366,9 +375,25 @@ ntfs_err_t ntfs_volume_open_io(ntfs_io_t *io, bool take_io_ownership,
 
     if (pthread_rwlock_init(&vol->vol_rwlock, NULL) != 0 ||
         pthread_mutex_init(&vol->mft_alloc_lock, NULL) != 0 ||
-        pthread_mutex_init(&vol->secure_lock, NULL) != 0) {
+        pthread_mutex_init(&vol->secure_lock, NULL) != 0 ||
+        pthread_mutex_init(&vol->extend_lock, NULL) != 0 ||
+        pthread_rwlock_init(&vol->mft_runlist_lock, NULL) != 0) {
         free(vol);
         return NTFS_ERR_NOMEM;
+    }
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if (pthread_mutex_init(&vol->dir_op_locks[i], NULL) != 0) {
+            for (uint32_t j = 0; j < i; ++j) {
+                pthread_mutex_destroy(&vol->dir_op_locks[j]);
+            }
+            pthread_rwlock_destroy(&vol->mft_runlist_lock);
+            pthread_mutex_destroy(&vol->extend_lock);
+            pthread_mutex_destroy(&vol->secure_lock);
+            pthread_mutex_destroy(&vol->mft_alloc_lock);
+            pthread_rwlock_destroy(&vol->vol_rwlock);
+            free(vol);
+            return NTFS_ERR_NOMEM;
+        }
     }
 
     ntfs_err_t err = ntfs_boot_read(io, true, &vol->boot, &vol->used_backup_boot);
@@ -441,7 +466,7 @@ ntfs_err_t ntfs_volume_open_io(ntfs_io_t *io, bool take_io_ownership,
                         volume_cleanup_partial(vol);
                         return NTFS_ERR_DIRTY_VOLUME;
                     }
-                } else if (!vol->opts.allow_dirty_ro && vol->is_dirty && !vol->opts.recover) {
+                } else if (!vol->opts.allow_dirty_ro && (log_dirty || vol->is_dirty)) {
                     vol->owns_io = false;
                     volume_cleanup_partial(vol);
                     return NTFS_ERR_DIRTY_VOLUME;
@@ -628,6 +653,7 @@ ntfs_err_t ntfs_volume_statfs(ntfs_volume_t *vol, ntfs_statfs_t *out) {
     if (vol == NULL || out == NULL) {
         return NTFS_ERR_INVAL;
     }
+    pthread_rwlock_rdlock(&vol->vol_rwlock);
     memset(out, 0, sizeof(*out));
     out->total_clusters    = vol->boot.total_clusters;
     out->free_clusters     = (vol->alloc != NULL) ? ntfs_alloc_free_clusters(vol->alloc) : 0u;
@@ -662,5 +688,6 @@ ntfs_err_t ntfs_volume_statfs(ntfs_volume_t *vol, ntfs_statfs_t *out) {
         ntfs_attr_close(&bm);
     }
 
+    pthread_rwlock_unlock(&vol->vol_rwlock);
     return NTFS_OK;
 }

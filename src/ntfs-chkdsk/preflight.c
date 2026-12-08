@@ -555,7 +555,7 @@ ntfs_err_t chkdsk_preflight(chkdsk_ctx_t *ctx, bool *out_early_exit) {
                             "Replayed $LogFile before verification (redone=%llu, undone=%llu).",
                             (unsigned long long)redone, (unsigned long long)undone);
                     } else {
-                        chkdsk_add_finding(ctx, 0, CHKDSK_SEV_ERROR, false, NTFS_MFT_LOGFILE,
+                        chkdsk_add_finding(ctx, 0, CHKDSK_SEV_ERROR, ctx->opts.fix, NTFS_MFT_LOGFILE,
                                            "$LogFile replay failed (%s); will reset during finalization.",
                                            ntfs_strerror(rerr));
                     }

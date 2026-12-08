@@ -99,6 +99,7 @@ typedef struct chkdsk_bitmap {
 } chkdsk_bitmap_t;
 
 ntfs_err_t chkdsk_bitmap_init(chkdsk_bitmap_t *bm, uint64_t nbits);
+ntfs_err_t chkdsk_bitmap_grow(chkdsk_bitmap_t *bm, uint64_t new_nbits);
 void       chkdsk_bitmap_free(chkdsk_bitmap_t *bm);
 bool       chkdsk_bitmap_get(const chkdsk_bitmap_t *bm, uint64_t idx);
 void       chkdsk_bitmap_set(chkdsk_bitmap_t *bm, uint64_t idx);
@@ -144,7 +145,7 @@ typedef struct chkdsk_crosslink {
     ntfs_mft_no_t owner_frs;      /* Secondary claimant to relocate */
     uint32_t      attr_type;
     uint8_t       attr_name_len;
-    uint8_t       attr_name[64];
+    uint8_t       attr_name[512];
     ntfs_vcn_t    vcn;
     bool          resolved;
 } chkdsk_crosslink_t;
@@ -274,6 +275,7 @@ ntfs_err_t chkdsk_stage2(chkdsk_ctx_t *ctx);
 ntfs_err_t chkdsk_stage3(chkdsk_ctx_t *ctx);
 
 /* stage45.c */
+ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings);
 ntfs_err_t chkdsk_post_stage3_system(chkdsk_ctx_t *ctx);
 ntfs_err_t chkdsk_stage45(chkdsk_ctx_t *ctx);
 ntfs_err_t chkdsk_finalize(chkdsk_ctx_t *ctx);

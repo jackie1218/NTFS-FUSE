@@ -58,7 +58,7 @@ struct ntfs_journal {
     /* Active write ring state */
     uint64_t          cur_seq;
     uint64_t          tail_page_off;
-    uint16_t          next_rec_off;
+    uint32_t          next_rec_off;
     uint8_t          *tail_page;
     bool              tail_dirty;
     uint8_t           rstr_ping_pong; /* 0 or 1 */
@@ -214,10 +214,14 @@ static void parse_rstr_page(uint8_t *page, size_t page_len, uint64_t lf_data_siz
     if (!((major == 1u && minor == 1u) || (major == 2u && minor == 0u))) {
         return;
     }
+    uint16_t usa_off = ntfs_le16(page + 0x04);
+    uint16_t usa_cnt = ntfs_le16(page + 0x06);
     if (ntfs_usa_unfixup(page, sys_pg, 0x1Eu, NULL) != NTFS_OK) {
         return;
     }
-    if (rest_off < 0x20u || (rest_off & 7u) != 0 || (size_t)rest_off + 0x30u > sys_pg) {
+    if (rest_off < 0x20u || (rest_off & 7u) != 0 ||
+        (size_t)usa_off + (size_t)usa_cnt * 2u > (size_t)rest_off ||
+        (size_t)rest_off + 0x30u > sys_pg) {
         return;
     }
 
@@ -233,7 +237,8 @@ static void parse_rstr_page(uint8_t *page, size_t page_len, uint64_t lf_data_siz
     uint16_t   data_off   = ntfs_le16(ra + 0x26);
     uint32_t   open_cnt   = ntfs_le32(ra + 0x28);
 
-    if ((size_t)rest_off + (size_t)ra_len > sys_pg) {
+    if ((size_t)rest_off + (size_t)ra_len > sys_pg ||
+        (size_t)rest_off + (size_t)cli_off + NTFS_LFS_CLIENT_REC_LEN > sys_pg) {
         return;
     }
     if (fsize < (int64_t)(8u * log_pg) || (uint64_t)fsize > lf_data_size) {
@@ -817,7 +822,8 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
                                     ntfs_lsn_t record_lsn, bool check_idempotency,
                                     bool *out_applied) {
     *out_applied = false;
-    if (op == NTFS_LOG_NOOP || lcn_count == 0 || lcns[0] < 0) {
+    if (op == NTFS_LOG_NOOP || lcn_count == 0 || lcns[0] < 0 ||
+        (uint64_t)lcns[0] >= vol->boot.total_clusters) {
         return NTFS_OK;
     }
 
@@ -832,7 +838,11 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
         return NTFS_OK;
     }
 
-    uint64_t disk_off = (uint64_t)lcns[0] * clus_size + (uint64_t)clus_blk_off * 512u;
+    uint64_t base_off = 0, disk_off = 0;
+    if (!ntfs_mul_u64((uint64_t)lcns[0], clus_size, &base_off) ||
+        !ntfs_add_u64(base_off, (uint64_t)clus_blk_off * 512u, &disk_off)) {
+        return NTFS_ERR_OVERFLOW;
+    }
     uint8_t *buf = (uint8_t *)malloc(blk_bytes);
     if (buf == NULL) {
         return NTFS_ERR_NOMEM;
@@ -934,10 +944,14 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
         if (data_len >= 8u) {
             uint32_t start_bit = ntfs_le32(data + 0);
             uint32_t bit_count = ntfs_le32(data + 4);
-            bool set_val = (op == NTFS_LOG_SET_BITS_BITMAP);
-            for (uint32_t b = 0; b < bit_count; ++b) {
-                uint32_t idx = start_bit + b;
-                if ((idx >> 3) < blk_bytes) {
+            uint32_t max_bits  = blk_bytes * 8u;
+            if (start_bit < max_bits) {
+                if (bit_count > max_bits - start_bit) {
+                    bit_count = max_bits - start_bit;
+                }
+                bool set_val = (op == NTFS_LOG_SET_BITS_BITMAP);
+                for (uint32_t b = 0; b < bit_count; ++b) {
+                    uint32_t idx = start_bit + b;
                     if (set_val) {
                         buf[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
                     } else {
@@ -1254,7 +1268,7 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
 
     /* Pass 3: Undo Pass (uncommitted Active / Prepared transactions, largest LSN first) */
     uint64_t undone = 0;
-    for (;;) {
+    for (size_t undo_steps = 0; undo_steps < max_steps; ++undo_steps) {
         size_t best_idx = SIZE_MAX;
         ntfs_lsn_t best_lsn = 0;
         for (size_t i = 0; i < ctx.tt_count; ++i) {
@@ -1274,6 +1288,7 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
             continue;
         }
 
+        ntfs_lsn_t next_undo = rec.prev_lsn;
         if (rec.record_type == NTFS_LFS_CLIENT_RECORD &&
             rec.data_len >= NTFS_LOG_REC_HDR_FIXED_LEN) {
             uint16_t undo_op  = ntfs_le16(rec.payload + 0x02);
@@ -1311,12 +1326,12 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
                 }
             }
 
-            ctx.tt[best_idx].undo_next_lsn = (undo_op == NTFS_LOG_COMPENSATION_RECORD)
+            next_undo = (undo_op == NTFS_LOG_COMPENSATION_RECORD)
                 ? rec.undo_next_lsn
                 : rec.prev_lsn;
-        } else {
-            ctx.tt[best_idx].undo_next_lsn = rec.prev_lsn;
         }
+        /* Strictly monotonic decrease guard against cyclic log pointers */
+        ctx.tt[best_idx].undo_next_lsn = (next_undo > 0 && next_undo < best_lsn) ? next_undo : 0;
         read_log_rec_free(&rec);
     }
 
@@ -1334,6 +1349,13 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
     j->is_clean = true;
     if (last_valid_lsn > j->current_lsn) {
         j->current_lsn = last_valid_lsn;
+    }
+    if (j->current_lsn > 0) {
+        j->cur_seq       = lsn_to_seq(j, j->current_lsn);
+        uint64_t off     = lsn_to_off(j, j->current_lsn);
+        uint64_t pgoff   = off & ~((uint64_t)j->log_page_size - 1u);
+        j->tail_page_off = next_ring_page_off(j, pgoff, &j->cur_seq);
+        j->next_rec_off  = j->log_page_data_offset;
     }
 
     if (out_redone != NULL) {
@@ -1371,7 +1393,8 @@ static ntfs_err_t flush_tail_page_locked(ntfs_journal_t *j, bool advance_page) {
         return NTFS_ERR_NOMEM;
     }
 
-    ntfs_put_le16(j->tail_page + 0x18, j->next_rec_off);
+    ntfs_put_le16(j->tail_page + 0x18,
+                  (uint16_t)((j->next_rec_off <= UINT16_MAX) ? j->next_rec_off : UINT16_MAX));
 
     /* Write Tail Copy page (Pages 2/3) first if not SINGLE_PAGE_IO */
     if ((j->restart_flags & NTFS_LFS_RESTART_SINGLE_PAGE_IO) == 0) {
@@ -1525,7 +1548,7 @@ static ntfs_err_t append_record_locked(ntfs_journal_t *j, uint32_t record_type,
     ntfs_put_le32(rh + 0x24, txn_id);
     ntfs_put_le16(rh + 0x28, multi ? NTFS_LFS_REC_MULTI_PAGE : 0u);
 
-    j->next_rec_off = (uint16_t)(j->next_rec_off + NTFS_LFS_REC_HDR_LEN);
+    j->next_rec_off += NTFS_LFS_REC_HDR_LEN;
     j->tail_dirty   = true;
 
     uint32_t written = 0;
@@ -1542,12 +1565,12 @@ static ntfs_err_t append_record_locked(ntfs_journal_t *j, uint32_t record_type,
         uint32_t need  = payload_len - written;
         uint32_t take  = (avail < need) ? avail : need;
         memcpy(j->tail_page + j->next_rec_off, payload + written, take);
-        j->next_rec_off = (uint16_t)(j->next_rec_off + take);
+        j->next_rec_off += take;
         j->tail_dirty   = true;
         written        += take;
     }
 
-    j->next_rec_off = (uint16_t)NTFS_ALIGN8(j->next_rec_off);
+    j->next_rec_off = (uint32_t)NTFS_ALIGN8(j->next_rec_off);
     uint32_t pflags = ntfs_le32(j->tail_page + 0x10) | NTFS_LFS_PAGE_LOG_RECORD_END;
     ntfs_put_le32(j->tail_page + 0x10, pflags);
     ntfs_put_sle64(j->tail_page + 0x20, lsn);
@@ -1627,6 +1650,10 @@ ntfs_err_t ntfs_journal_log_op(ntfs_journal_t *j, ntfs_txn_id_t txn,
     uint32_t redo_off = hdr_len;
     uint32_t undo_off = (uint32_t)NTFS_ALIGN8(redo_off + redo_len);
     uint32_t total    = undo_off + undo_len;
+    if (redo_off > UINT16_MAX || undo_off > UINT16_MAX || total > UINT16_MAX) {
+        pthread_mutex_unlock(&j->lock);
+        return NTFS_ERR_INVAL;
+    }
 
     uint8_t *payload = (uint8_t *)calloc(1, total);
     if (payload == NULL) {
@@ -1729,7 +1756,8 @@ ntfs_err_t ntfs_journal_txn_abort(ntfs_journal_t *j, ntfs_txn_id_t txn) {
     /* Flush tail so we can read back records if needed */
     ntfs_err_t err = flush_tail_page_locked(j, false);
     ntfs_lsn_t cur = t->undo_next_lsn;
-    while (err == NTFS_OK && cur > 0) {
+    size_t max_steps = (size_t)(j->file_size / 48u);
+    for (size_t step = 0; err == NTFS_OK && cur > 0 && step < max_steps; ++step) {
         read_log_rec_t rec;
         if (read_log_record_at(j, cur, &rec) != NTFS_OK) {
             break;
@@ -1761,8 +1789,12 @@ ntfs_err_t ntfs_journal_txn_abort(ntfs_journal_t *j, ntfs_txn_id_t txn) {
                                         j->current_lsn + 1, false, &applied);
             }
         }
-        cur = rec.prev_lsn;
+        ntfs_lsn_t prev = rec.prev_lsn;
         read_log_rec_free(&rec);
+        if (prev >= cur) {
+            break;
+        }
+        cur = prev;
     }
 
     uint8_t forget_buf[NTFS_LOG_REC_HDR_FIXED_LEN];

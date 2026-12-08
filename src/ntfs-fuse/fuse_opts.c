@@ -101,13 +101,14 @@ static int ntfs_fuse_opt_proc(void *data, const char *arg, int key,
     switch (key) {
     case FUSE_OPT_KEY_NONOPT:
         if (ctx->nonopt_count == 0) {
-            free(opts->device);
-            opts->device = strdup(arg);
-            if (opts->device == NULL) {
+            char *dup = strdup(arg);
+            if (dup == NULL) {
                 fprintf(stderr, "ntfs-fuse: out of memory\n");
                 ctx->has_error = true;
                 return -1;
             }
+            free(opts->device);
+            opts->device = dup;
             ctx->nonopt_count++;
             return 0; /* Consume device; keep mountpoint for fuse_parse_cmdline */
         }

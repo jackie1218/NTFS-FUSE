@@ -175,8 +175,8 @@ static ntfs_err_t convert_and_validate_name(ntfs_volume_t *vol,
  * Lookup, Getattr, Setattr, Readdir
  * ========================================================================== */
 
-ntfs_err_t ntfs_op_getattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
-                           ntfs_stat_t *out_st) {
+static ntfs_err_t op_getattr_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                      ntfs_stat_t *out_st) {
     if (vol == NULL || out_st == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -279,15 +279,29 @@ ntfs_err_t ntfs_op_getattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     return NTFS_OK;
 }
 
+ntfs_err_t ntfs_op_getattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                           ntfs_stat_t *out_st) {
+    if (vol == NULL || out_st == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_rdlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_getattr_unlocked(vol, mft_no, out_st);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
 ntfs_err_t ntfs_op_lookup(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                           const char *name_utf8, ntfs_mft_no_t *out_mft_no,
                           ntfs_stat_t *out_st) {
     if (vol == NULL || name_utf8 == NULL || out_mft_no == NULL) {
         return NTFS_ERR_INVAL;
     }
+    pthread_rwlock_rdlock(&vol->vol_rwlock);
     if (name_utf8[0] == '.' && name_utf8[1] == '\0') {
         *out_mft_no = dir_mft_no;
-        return (out_st != NULL) ? ntfs_op_getattr(vol, dir_mft_no, out_st) : NTFS_OK;
+        ntfs_err_t err = (out_st != NULL) ? op_getattr_unlocked(vol, dir_mft_no, out_st) : NTFS_OK;
+        pthread_rwlock_unlock(&vol->vol_rwlock);
+        return err;
     }
 
     bool cs = dir_is_case_sensitive(vol, dir_mft_no);
@@ -296,22 +310,28 @@ ntfs_err_t ntfs_op_lookup(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     ntfs_err_t err = ntfs_utf8_to_utf16le(name_utf8, strlen(name_utf8),
                                           name_u16, NTFS_MAX_NAME_CHARS, &name_chars);
     if (err != NTFS_OK) {
+        pthread_rwlock_unlock(&vol->vol_rwlock);
         return err;
     }
 
     ntfs_mft_ref_t ref = 0;
     err = ntfs_dir_lookup(vol, dir_mft_no, name_u16, name_chars, cs, &ref, NULL);
     if (err != NTFS_OK) {
+        pthread_rwlock_unlock(&vol->vol_rwlock);
         return err;
     }
 
     ntfs_mft_no_t child = NTFS_MFT_NO(ref);
     *out_mft_no = child;
     if (out_st != NULL) {
-        return ntfs_op_getattr(vol, child, out_st);
+        err = op_getattr_unlocked(vol, child, out_st);
     }
-    return NTFS_OK;
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
 }
+
+static ntfs_err_t op_truncate_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                       uint64_t new_size);
 
 ntfs_err_t ntfs_op_setattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
                            const ntfs_setattr_req_t *req, ntfs_stat_t *out_st) {
@@ -322,16 +342,20 @@ ntfs_err_t ntfs_op_setattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         return NTFS_ERR_ROFS;
     }
 
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = NTFS_OK;
     if ((req->mask & NTFS_SETATTR_SIZE) != 0) {
-        ntfs_err_t err = ntfs_op_truncate(vol, mft_no, req->size);
+        err = op_truncate_unlocked(vol, mft_no, req->size);
         if (err != NTFS_OK) {
+            pthread_rwlock_unlock(&vol->vol_rwlock);
             return err;
         }
     }
 
     ntfs_std_info_t si;
-    ntfs_err_t err = read_std_info(vol, mft_no, &si, NULL);
+    err = read_std_info(vol, mft_no, &si, NULL);
     if (err != NTFS_OK) {
+        pthread_rwlock_unlock(&vol->vol_rwlock);
         return err;
     }
 
@@ -367,6 +391,7 @@ ntfs_err_t ntfs_op_setattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         }
         err = write_std_info(vol, mft_no, &si);
         if (err != NTFS_OK) {
+            pthread_rwlock_unlock(&vol->vol_rwlock);
             return err;
         }
     }
@@ -390,14 +415,16 @@ ntfs_err_t ntfs_op_setattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         }
         err = ntfs_wsl_meta_write(vol, mft_no, &wsl);
         if (err != NTFS_OK) {
+            pthread_rwlock_unlock(&vol->vol_rwlock);
             return err;
         }
     }
 
     if (out_st != NULL) {
-        return ntfs_op_getattr(vol, mft_no, out_st);
+        err = op_getattr_unlocked(vol, mft_no, out_st);
     }
-    return NTFS_OK;
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
 }
 
 typedef struct readdir_wrap {
@@ -424,7 +451,7 @@ static bool readdir_enum_bridge(ntfs_mft_ref_t ref, const ntfs_file_name_t *fn,
     ntfs_stat_t st;
     const ntfs_stat_t *st_ptr = NULL;
     if (w->include_stat) {
-        if (ntfs_op_getattr(w->vol, mft_no, &st) == NTFS_OK) {
+        if (op_getattr_unlocked(w->vol, mft_no, &st) == NTFS_OK) {
             st_ptr = &st;
         }
     }
@@ -437,8 +464,11 @@ ntfs_err_t ntfs_op_readdir(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     if (vol == NULL || cb == NULL) {
         return NTFS_ERR_INVAL;
     }
+    pthread_rwlock_rdlock(&vol->vol_rwlock);
     readdir_wrap_t w = { vol, include_stat, cb, ctx };
-    return ntfs_dir_enum(vol, dir_mft_no, start_cookie, readdir_enum_bridge, &w);
+    ntfs_err_t err = ntfs_dir_enum(vol, dir_mft_no, start_cookie, readdir_enum_bridge, &w);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
 }
 
 /* ==========================================================================
@@ -682,7 +712,7 @@ static ntfs_err_t create_common(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
 
     *out_mft_no = new_no;
     if (out_st != NULL) {
-        return ntfs_op_getattr(vol, new_no, out_st);
+        return op_getattr_unlocked(vol, new_no, out_st);
     }
     return NTFS_OK;
 }
@@ -690,20 +720,35 @@ static ntfs_err_t create_common(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
 ntfs_err_t ntfs_op_create(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                           const char *name_utf8, mode_t mode,
                           ntfs_mft_no_t *out_mft_no, ntfs_stat_t *out_st) {
-    return create_common(vol, dir_mft_no, name_utf8, false, S_IFREG | (mode & 07777u),
-                         0, NULL, 0, 0, out_mft_no, out_st);
+    if (vol == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = create_common(vol, dir_mft_no, name_utf8, false, S_IFREG | (mode & 07777u),
+                                   0, NULL, 0, 0, out_mft_no, out_st);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
 }
 
 ntfs_err_t ntfs_op_mkdir(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                          const char *name_utf8, mode_t mode,
                          ntfs_mft_no_t *out_mft_no, ntfs_stat_t *out_st) {
-    return create_common(vol, dir_mft_no, name_utf8, true, S_IFDIR | (mode & 07777u),
-                         0, NULL, 0, 0, out_mft_no, out_st);
+    if (vol == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = create_common(vol, dir_mft_no, name_utf8, true, S_IFDIR | (mode & 07777u),
+                                   0, NULL, 0, 0, out_mft_no, out_st);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
 }
 
 ntfs_err_t ntfs_op_mknod(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                          const char *name_utf8, mode_t mode, dev_t rdev,
                          ntfs_mft_no_t *out_mft_no, ntfs_stat_t *out_st) {
+    if (vol == NULL) {
+        return NTFS_ERR_INVAL;
+    }
     if (S_ISREG(mode) || (mode & S_IFMT) == 0) {
         return ntfs_op_create(vol, dir_mft_no, name_utf8, mode, out_mft_no, out_st);
     }
@@ -727,14 +772,17 @@ ntfs_err_t ntfs_op_mknod(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     if (err != NTFS_OK) {
         return err;
     }
-    return create_common(vol, dir_mft_no, name_utf8, false, mode, rdev,
-                         rp_buf, rp_len, tag, out_mft_no, out_st);
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    err = create_common(vol, dir_mft_no, name_utf8, false, mode, rdev,
+                        rp_buf, rp_len, tag, out_mft_no, out_st);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
 }
 
 ntfs_err_t ntfs_op_symlink(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                            const char *name_utf8, const char *target_utf8,
                            ntfs_mft_no_t *out_mft_no, ntfs_stat_t *out_st) {
-    if (target_utf8 == NULL) {
+    if (vol == NULL || target_utf8 == NULL) {
         return NTFS_ERR_INVAL;
     }
     size_t tlen = strlen(target_utf8);
@@ -749,9 +797,12 @@ ntfs_err_t ntfs_op_symlink(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     if (err != NTFS_OK) {
         return err;
     }
-    return create_common(vol, dir_mft_no, name_utf8, false, S_IFLNK | 0777u, 0,
-                         rp_buf, rp_len, NTFS_REPARSE_TAG_LX_SYMLINK,
-                         out_mft_no, out_st);
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    err = create_common(vol, dir_mft_no, name_utf8, false, S_IFLNK | 0777u, 0,
+                        rp_buf, rp_len, NTFS_REPARSE_TAG_LX_SYMLINK,
+                        out_mft_no, out_st);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
 }
 
 ntfs_err_t ntfs_op_readlink(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
@@ -759,8 +810,10 @@ ntfs_err_t ntfs_op_readlink(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     if (vol == NULL || out_buf == NULL || out_len == NULL) {
         return NTFS_ERR_INVAL;
     }
+    pthread_rwlock_rdlock(&vol->vol_rwlock);
     ntfs_reparse_info_t rp;
     ntfs_err_t err = ntfs_reparse_read(vol, mft_no, &rp);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
     if (err != NTFS_OK) {
         return err;
     }
@@ -874,8 +927,8 @@ static ntfs_err_t remove_fn_attr_from_frs(ntfs_volume_t *vol, ntfs_mft_no_t mft_
     return err;
 }
 
-ntfs_err_t ntfs_op_unlink(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
-                          const char *name_utf8) {
+static ntfs_err_t op_unlink_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
+                                     const char *name_utf8) {
     if (vol == NULL || name_utf8 == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -916,6 +969,49 @@ ntfs_err_t ntfs_op_unlink(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     uint16_t rem_links = 0;
     err = remove_fn_attr_from_frs(vol, target, dir_mft_no, name_u16, name_chars,
                                   cs, &rem_links);
+    /* Also remove any paired DOS 8.3 alias in the same parent directory */
+    if (err == NTFS_OK) {
+        uint32_t frs_size = vol->boot.mft_record_size;
+        uint8_t *frs = (uint8_t *)malloc(frs_size);
+        if (frs != NULL) {
+            if (ntfs_mft_read_record(vol, target, frs) == NTFS_OK) {
+                ntfs_attr_iter_t it;
+                bool has_other_in_dir = false;
+                size_t dos_off = 0;
+                bool has_dos = false;
+                ntfs_file_name_t dos_fn;
+                if (ntfs_attr_iter_init(frs, frs_size, &it) == NTFS_OK) {
+                    ntfs_attr_hdr_t ah;
+                    size_t aoff = 0;
+                    while (ntfs_attr_iter_next(&it, &ah, &aoff) == NTFS_OK) {
+                        if (ah.type == NTFS_AT_FILE_NAME && ah.non_resident == 0) {
+                            ntfs_file_name_t fn;
+                            if (ntfs_file_name_parse(frs + aoff + ah.value_offset,
+                                                     ah.value_length, &fn) == NTFS_OK &&
+                                NTFS_MFT_NO(fn.parent_dir) == dir_mft_no) {
+                                if (fn.name_type == NTFS_FN_DOS) {
+                                    has_dos = true;
+                                    dos_off = aoff;
+                                    dos_fn  = fn;
+                                } else {
+                                    has_other_in_dir = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (has_dos && !has_other_in_dir) {
+                    (void)ntfs_dir_delete(vol, dir_mft_no, dos_fn.name_utf16le,
+                                          dos_fn.name_len, false);
+                    if (ntfs_frs_delete_attr_at(frs, frs_size, dos_off) == NTFS_OK) {
+                        (void)ntfs_mft_write_record(vol, target, frs);
+                    }
+                }
+            }
+            free(frs);
+        }
+    }
+
     if (err == NTFS_OK && rem_links == 0) {
         (void)ntfs_reparse_delete(vol, target);
         free_all_nonres_streams(vol, target);
@@ -932,8 +1028,19 @@ ntfs_err_t ntfs_op_unlink(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     return err;
 }
 
-ntfs_err_t ntfs_op_rmdir(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
-                         const char *name_utf8) {
+ntfs_err_t ntfs_op_unlink(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
+                          const char *name_utf8) {
+    if (vol == NULL || name_utf8 == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_unlink_unlocked(vol, dir_mft_no, name_utf8);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
+static ntfs_err_t op_rmdir_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
+                                    const char *name_utf8) {
     if (vol == NULL || name_utf8 == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -996,9 +1103,20 @@ ntfs_err_t ntfs_op_rmdir(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     return err;
 }
 
-ntfs_err_t ntfs_op_link(ntfs_volume_t *vol, ntfs_mft_no_t target_mft_no,
-                        ntfs_mft_no_t new_dir, const char *new_name,
-                        ntfs_stat_t *out_st) {
+ntfs_err_t ntfs_op_rmdir(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
+                         const char *name_utf8) {
+    if (vol == NULL || name_utf8 == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_rmdir_unlocked(vol, dir_mft_no, name_utf8);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
+static ntfs_err_t op_link_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t target_mft_no,
+                                   ntfs_mft_no_t new_dir, const char *new_name,
+                                   ntfs_stat_t *out_st) {
     if (vol == NULL || new_name == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -1104,15 +1222,27 @@ ntfs_err_t ntfs_op_link(ntfs_volume_t *vol, ntfs_mft_no_t target_mft_no,
     }
 
     if (out_st != NULL) {
-        return ntfs_op_getattr(vol, target_mft_no, out_st);
+        return op_getattr_unlocked(vol, target_mft_no, out_st);
     }
     return NTFS_OK;
 }
 
-ntfs_err_t ntfs_op_rename(ntfs_volume_t *vol,
-                          ntfs_mft_no_t old_dir, const char *old_name,
-                          ntfs_mft_no_t new_dir, const char *new_name,
-                          uint32_t flags) {
+ntfs_err_t ntfs_op_link(ntfs_volume_t *vol, ntfs_mft_no_t target_mft_no,
+                        ntfs_mft_no_t new_dir, const char *new_name,
+                        ntfs_stat_t *out_st) {
+    if (vol == NULL || new_name == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_link_unlocked(vol, target_mft_no, new_dir, new_name, out_st);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
+static ntfs_err_t op_rename_unlocked(ntfs_volume_t *vol,
+                                     ntfs_mft_no_t old_dir, const char *old_name,
+                                     ntfs_mft_no_t new_dir, const char *new_name,
+                                     uint32_t flags) {
     if (vol == NULL || old_name == NULL || new_name == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -1156,6 +1286,49 @@ ntfs_err_t ntfs_op_rename(ntfs_volume_t *vol,
     }
     bool src_is_dir = (src_hdr.flags & NTFS_MFT_REC_IS_DIRECTORY) != 0;
 
+    /* Prevent moving a directory into itself or a descendant (cycle guard) */
+    if (src_is_dir && old_dir != new_dir) {
+        ntfs_mft_no_t cur = new_dir;
+        for (uint32_t depth = 0; depth < 256u; ++depth) {
+            if (cur == src_no) {
+                return NTFS_ERR_INVAL;
+            }
+            if (cur == NTFS_MFT_ROOT) {
+                break;
+            }
+            uint32_t frs_sz = vol->boot.mft_record_size;
+            uint8_t *pfrs = (uint8_t *)malloc(frs_sz);
+            if (pfrs == NULL) {
+                return NTFS_ERR_NOMEM;
+            }
+            ntfs_mft_no_t next_parent = NTFS_MFT_ROOT;
+            bool found_parent = false;
+            if (ntfs_mft_read_record(vol, cur, pfrs) == NTFS_OK) {
+                ntfs_attr_iter_t pit;
+                if (ntfs_attr_iter_init(pfrs, frs_sz, &pit) == NTFS_OK) {
+                    ntfs_attr_hdr_t pah;
+                    size_t paoff = 0;
+                    while (ntfs_attr_iter_next(&pit, &pah, &paoff) == NTFS_OK) {
+                        if (pah.type == NTFS_AT_FILE_NAME && pah.non_resident == 0) {
+                            ntfs_file_name_t pfn;
+                            if (ntfs_file_name_parse(pfrs + paoff + pah.value_offset,
+                                                     pah.value_length, &pfn) == NTFS_OK) {
+                                next_parent = NTFS_MFT_NO(pfn.parent_dir);
+                                found_parent = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            free(pfrs);
+            if (!found_parent || next_parent == cur) {
+                break;
+            }
+            cur = next_parent;
+        }
+    }
+
     ntfs_mft_hdr_t new_dir_hdr;
     err = read_std_info(vol, new_dir, NULL, &new_dir_hdr);
     if (err != NTFS_OK) {
@@ -1166,9 +1339,16 @@ ntfs_err_t ntfs_op_rename(ntfs_volume_t *vol,
     ntfs_mft_ref_t dst_ref = 0;
     if (ntfs_dir_lookup(vol, new_dir, new_u16, new_chars, new_cs, &dst_ref, NULL) == NTFS_OK) {
         ntfs_mft_no_t dst_no = NTFS_MFT_NO(dst_ref);
-        if (dst_no == src_no && old_dir == new_dir) {
-            /* Case-only rename in same directory? Allow if exact strings differ */
-            if (ntfs_cmp_utf16le_exact(old_u16, old_chars, new_u16, new_chars) == 0) {
+        if (dst_no == src_no) {
+            /* Allow case-only rename of the exact same entry in the same directory;
+             * otherwise (same name OR two different hard links to the same inode),
+             * POSIX rename() is a no-op returning success. */
+            bool is_case_only_same_entry =
+                (old_dir == new_dir) &&
+                (ntfs_upcase_cmp_utf16le(&vol->upcase, old_u16, old_chars,
+                                         new_u16, new_chars) == 0) &&
+                (ntfs_cmp_utf16le_exact(old_u16, old_chars, new_u16, new_chars) != 0);
+            if (!is_case_only_same_entry) {
                 return NTFS_OK;
             }
         } else {
@@ -1188,8 +1368,8 @@ ntfs_err_t ntfs_op_rename(ntfs_volume_t *vol,
                 return NTFS_ERR_ISDIR;
             }
             err = dst_is_dir
-                ? ntfs_op_rmdir(vol, new_dir, new_name)
-                : ntfs_op_unlink(vol, new_dir, new_name);
+                ? op_rmdir_unlocked(vol, new_dir, new_name)
+                : op_unlink_unlocked(vol, new_dir, new_name);
             if (err != NTFS_OK) {
                 return err;
             }
@@ -1242,6 +1422,25 @@ ntfs_err_t ntfs_op_rename(ntfs_volume_t *vol,
                 }
             }
         }
+        /* Also remove any orphaned DOS 8.3 alias in old_dir */
+        if (ntfs_attr_iter_init(frs, frs_size, &it) == NTFS_OK) {
+            ntfs_attr_hdr_t ah;
+            size_t aoff = 0;
+            while (ntfs_attr_iter_next(&it, &ah, &aoff) == NTFS_OK) {
+                if (ah.type == NTFS_AT_FILE_NAME && ah.non_resident == 0) {
+                    ntfs_file_name_t fn;
+                    if (ntfs_file_name_parse(frs + aoff + ah.value_offset,
+                                             ah.value_length, &fn) == NTFS_OK &&
+                        NTFS_MFT_NO(fn.parent_dir) == old_dir &&
+                        fn.name_type == NTFS_FN_DOS) {
+                        (void)ntfs_dir_delete(vol, old_dir, fn.name_utf16le,
+                                              fn.name_len, false);
+                        (void)ntfs_frs_delete_attr_at(frs, frs_size, aoff);
+                        break;
+                    }
+                }
+            }
+        }
         uint8_t fn_buf[600];
         size_t fn_len = 0;
         err = ntfs_file_name_serialize(&new_fn, fn_buf, sizeof(fn_buf), &fn_len);
@@ -1266,6 +1465,19 @@ ntfs_err_t ntfs_op_rename(ntfs_volume_t *vol,
     return err;
 }
 
+ntfs_err_t ntfs_op_rename(ntfs_volume_t *vol,
+                          ntfs_mft_no_t old_dir, const char *old_name,
+                          ntfs_mft_no_t new_dir, const char *new_name,
+                          uint32_t flags) {
+    if (vol == NULL || old_name == NULL || new_name == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_rename_unlocked(vol, old_dir, old_name, new_dir, new_name, flags);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
 /* ==========================================================================
  * File Data I/O: Read / Write / Truncate / Fallocate / Fsync
  * ========================================================================== */
@@ -1274,8 +1486,10 @@ static void maybe_update_atime(ntfs_volume_t *vol, ntfs_mft_no_t mft_no) {
     if (vol->opts.read_only || vol->opts.lastaccess == NTFS_ATIME_NOATIME) {
         return;
     }
+    pthread_rwlock_rdlock(&vol->vol_rwlock);
     ntfs_std_info_t si;
     if (read_std_info(vol, mft_no, &si, NULL) != NTFS_OK) {
+        pthread_rwlock_unlock(&vol->vol_rwlock);
         return;
     }
     ntfs_time_t now = ntfs_now();
@@ -1295,9 +1509,14 @@ static void maybe_update_atime(ntfs_volume_t *vol, ntfs_mft_no_t mft_no) {
     case NTFS_ATIME_NOATIME:
         break;
     }
+    pthread_rwlock_unlock(&vol->vol_rwlock);
     if (do_update) {
-        si.atime = now;
-        (void)write_std_info(vol, mft_no, &si);
+        pthread_rwlock_wrlock(&vol->vol_rwlock);
+        if (read_std_info(vol, mft_no, &si, NULL) == NTFS_OK) {
+            si.atime = now;
+            (void)write_std_info(vol, mft_no, &si);
+        }
+        pthread_rwlock_unlock(&vol->vol_rwlock);
     }
 }
 
@@ -1309,15 +1528,19 @@ ntfs_err_t ntfs_op_read(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     }
     *out_read = 0;
 
+    pthread_rwlock_rdlock(&vol->vol_rwlock);
+
     /* Check WOF compressed file */
     bool is_wof = false;
     ntfs_wof_info_t winfo;
     ntfs_err_t err = ntfs_wof_detect(vol, mft_no, &is_wof, &winfo);
     if (err != NTFS_OK) {
+        pthread_rwlock_unlock(&vol->vol_rwlock);
         return err;
     }
     if (is_wof) {
         err = ntfs_wof_pread(vol, mft_no, &winfo, buf, len, offset, out_read);
+        pthread_rwlock_unlock(&vol->vol_rwlock);
         if (err == NTFS_OK) {
             maybe_update_atime(vol, mft_no);
         }
@@ -1331,6 +1554,7 @@ ntfs_err_t ntfs_op_read(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         (si.file_attributes & NTFS_FA_REPARSE_POINT) != 0) {
         ntfs_reparse_info_t rp;
         if (ntfs_reparse_read(vol, mft_no, &rp) == NTFS_OK && ntfs_reparse_is_cloud(rp.tag)) {
+            pthread_rwlock_unlock(&vol->vol_rwlock);
             return NTFS_ERR_NODATA;
         }
     }
@@ -1338,6 +1562,7 @@ ntfs_err_t ntfs_op_read(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     ntfs_attr_handle_t data_attr;
     err = ntfs_attr_open(vol, mft_no, NTFS_AT_DATA, NULL, 0, &data_attr);
     if (err != NTFS_OK) {
+        pthread_rwlock_unlock(&vol->vol_rwlock);
         return err;
     }
 
@@ -1347,6 +1572,7 @@ ntfs_err_t ntfs_op_read(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         err = ntfs_attr_pread(&data_attr, buf, len, offset, out_read);
     }
     ntfs_attr_close(&data_attr);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
 
     if (err == NTFS_OK) {
         maybe_update_atime(vol, mft_no);
@@ -1412,9 +1638,9 @@ static void sync_file_name_dup_info(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     free(frs);
 }
 
-ntfs_err_t ntfs_op_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
-                         const void *buf, size_t len, uint64_t offset,
-                         size_t *out_written) {
+static ntfs_err_t op_write_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                    const void *buf, size_t len, uint64_t offset,
+                                    size_t *out_written) {
     if (vol == NULL || buf == NULL || out_written == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -1458,8 +1684,20 @@ ntfs_err_t ntfs_op_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     return err;
 }
 
-ntfs_err_t ntfs_op_truncate(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
-                            uint64_t new_size) {
+ntfs_err_t ntfs_op_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                         const void *buf, size_t len, uint64_t offset,
+                         size_t *out_written) {
+    if (vol == NULL || buf == NULL || out_written == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_write_unlocked(vol, mft_no, buf, len, offset, out_written);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
+static ntfs_err_t op_truncate_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                       uint64_t new_size) {
     if (vol == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -1496,8 +1734,19 @@ ntfs_err_t ntfs_op_truncate(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     return err;
 }
 
-ntfs_err_t ntfs_op_fallocate(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
-                             int mode, uint64_t offset, uint64_t len) {
+ntfs_err_t ntfs_op_truncate(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                            uint64_t new_size) {
+    if (vol == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_truncate_unlocked(vol, mft_no, new_size);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
+static ntfs_err_t op_fallocate_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                        int mode, uint64_t offset, uint64_t len) {
     if (vol == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -1526,7 +1775,20 @@ ntfs_err_t ntfs_op_fallocate(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         if ((mode & FALLOC_FL_KEEP_SIZE) == 0) {
             return NTFS_ERR_NOTSUP;
         }
-        /* Zero-fill the punched range (safe for both sparse and non-sparse files) */
+        ntfs_attr_handle_t cur_data;
+        err = ntfs_attr_open(vol, mft_no, NTFS_AT_DATA, NULL, 0, &cur_data);
+        if (err != NTFS_OK) {
+            return err;
+        }
+        uint64_t fsize = cur_data.data_size;
+        ntfs_attr_close(&cur_data);
+        if (offset >= fsize) {
+            return NTFS_OK;
+        }
+        if (end_off > fsize) {
+            end_off = fsize;
+        }
+        /* Zero-fill the punched range without extending file size */
         const size_t zsz = 65536u;
         uint8_t *zbuf = (uint8_t *)calloc(1, zsz);
         if (zbuf == NULL) {
@@ -1536,7 +1798,7 @@ ntfs_err_t ntfs_op_fallocate(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         while (cur < end_off) {
             size_t step = (end_off - cur < zsz) ? (size_t)(end_off - cur) : zsz;
             size_t wr = 0;
-            err = ntfs_op_write(vol, mft_no, zbuf, step, cur, &wr);
+            err = op_write_unlocked(vol, mft_no, zbuf, step, cur, &wr);
             if (err != NTFS_OK) {
                 break;
             }
@@ -1552,14 +1814,69 @@ ntfs_err_t ntfs_op_fallocate(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         return err;
     }
     uint64_t old_size = data_attr.data_size;
-    if (end_off > old_size) {
+    uint64_t old_init = data_attr.initialized_size;
+    if ((mode & FALLOC_FL_KEEP_SIZE) != 0) {
+        /* Preallocate clusters up to end_off while preserving logical data_size */
+        if (end_off > data_attr.allocated_size) {
+            err = ntfs_attr_truncate(&data_attr, end_off);
+            if (err == NTFS_OK && data_attr.non_resident) {
+                uint64_t new_alloc = data_attr.allocated_size;
+                uint32_t frs_size  = vol->boot.mft_record_size;
+                uint8_t *frs = (uint8_t *)malloc(frs_size);
+                if (frs == NULL) {
+                    err = NTFS_ERR_NOMEM;
+                } else {
+                    err = ntfs_mft_read_record(vol, mft_no, frs);
+                    if (err == NTFS_OK) {
+                        ntfs_attr_hdr_t ah;
+                        size_t aoff = 0;
+                        err = ntfs_frs_find_attr(frs, frs_size, NTFS_AT_DATA,
+                                                 NULL, 0, &ah, &aoff);
+                        if (err == NTFS_OK && ah.non_resident != 0) {
+                            uint64_t keep_init = (old_init <= old_size) ? old_init : old_size;
+                            ntfs_put_le64(frs + aoff + 0x30u, old_size);
+                            ntfs_put_le64(frs + aoff + 0x38u, keep_init);
+                            err = ntfs_mft_write_record(vol, mft_no, frs);
+                        }
+                    }
+                    free(frs);
+                }
+                if (err == NTFS_OK) {
+                    ntfs_std_info_t si;
+                    if (read_std_info(vol, mft_no, &si, NULL) == NTFS_OK) {
+                        si.ctime = ntfs_now();
+                        (void)write_std_info(vol, mft_no, &si);
+                        sync_file_name_dup_info(vol, mft_no, new_alloc, old_size, &si);
+                    }
+                }
+            }
+        }
+    } else if (end_off > old_size) {
         err = ntfs_attr_truncate(&data_attr, end_off);
-        if (err == NTFS_OK && (mode & FALLOC_FL_KEEP_SIZE) != 0) {
-            /* Keep logical data_size unchanged */
-            err = ntfs_attr_truncate(&data_attr, old_size);
+        if (err == NTFS_OK) {
+            ntfs_std_info_t si;
+            if (read_std_info(vol, mft_no, &si, NULL) == NTFS_OK) {
+                ntfs_time_t now = ntfs_now();
+                si.mtime = now;
+                si.ctime = now;
+                (void)write_std_info(vol, mft_no, &si);
+                sync_file_name_dup_info(vol, mft_no, data_attr.allocated_size,
+                                        data_attr.data_size, &si);
+            }
         }
     }
     ntfs_attr_close(&data_attr);
+    return err;
+}
+
+ntfs_err_t ntfs_op_fallocate(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                             int mode, uint64_t offset, uint64_t len) {
+    if (vol == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_fallocate_unlocked(vol, mft_no, mode, offset, len);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
     return err;
 }
 
@@ -1572,6 +1889,7 @@ ntfs_err_t ntfs_op_fsync(ntfs_volume_t *vol, ntfs_mft_no_t mft_no, bool datasync
     if (vol->opts.read_only) {
         return NTFS_OK;
     }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
     ntfs_err_t err = NTFS_OK;
     if (vol->mft_cache != NULL) {
         err = ntfs_mft_cache_flush_all(vol->mft_cache);
@@ -1588,6 +1906,7 @@ ntfs_err_t ntfs_op_fsync(ntfs_volume_t *vol, ntfs_mft_no_t mft_no, bool datasync
     if (err == NTFS_OK) {
         err = ntfs_io_sync(vol->io);
     }
+    pthread_rwlock_unlock(&vol->vol_rwlock);
     return err;
 }
 
@@ -1598,9 +1917,9 @@ ntfs_err_t ntfs_op_fsync(ntfs_volume_t *vol, ntfs_mft_no_t mft_no, bool datasync
 #define NTFS_XATTR_STREAM_PREFIX "user.ntfs.stream."
 #define NTFS_XATTR_STREAM_PLEN   17u
 
-ntfs_err_t ntfs_op_getxattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
-                            const char *name, void *buf, size_t cap,
-                            size_t *out_len) {
+static ntfs_err_t op_getxattr_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                       const char *name, void *buf, size_t cap,
+                                       size_t *out_len) {
     if (vol == NULL || name == NULL || out_len == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -1730,9 +2049,21 @@ ntfs_err_t ntfs_op_getxattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     return NTFS_OK;
 }
 
-ntfs_err_t ntfs_op_setxattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
-                            const char *name, const void *val, size_t len,
-                            int flags) {
+ntfs_err_t ntfs_op_getxattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                            const char *name, void *buf, size_t cap,
+                            size_t *out_len) {
+    if (vol == NULL || name == NULL || out_len == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_rdlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_getxattr_unlocked(vol, mft_no, name, buf, cap, out_len);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
+static ntfs_err_t op_setxattr_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                       const char *name, const void *val, size_t len,
+                                       int flags) {
     if (vol == NULL || name == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -1849,8 +2180,20 @@ ntfs_err_t ntfs_op_setxattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     return NTFS_ERR_NOTSUP;
 }
 
-ntfs_err_t ntfs_op_listxattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
-                             char *buf, size_t cap, size_t *out_len) {
+ntfs_err_t ntfs_op_setxattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                            const char *name, const void *val, size_t len,
+                            int flags) {
+    if (vol == NULL || name == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_setxattr_unlocked(vol, mft_no, name, val, len, flags);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
+static ntfs_err_t op_listxattr_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                        char *buf, size_t cap, size_t *out_len) {
     if (vol == NULL || out_len == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -1915,8 +2258,19 @@ ntfs_err_t ntfs_op_listxattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     return NTFS_OK;
 }
 
-ntfs_err_t ntfs_op_removexattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
-                               const char *name) {
+ntfs_err_t ntfs_op_listxattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                             char *buf, size_t cap, size_t *out_len) {
+    if (vol == NULL || out_len == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_rdlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_listxattr_unlocked(vol, mft_no, buf, cap, out_len);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
+}
+
+static ntfs_err_t op_removexattr_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                          const char *name) {
     if (vol == NULL || name == NULL) {
         return NTFS_ERR_INVAL;
     }
@@ -1972,4 +2326,15 @@ ntfs_err_t ntfs_op_removexattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     }
 
     return NTFS_ERR_NOTSUP;
+}
+
+ntfs_err_t ntfs_op_removexattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                               const char *name) {
+    if (vol == NULL || name == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    pthread_rwlock_wrlock(&vol->vol_rwlock);
+    ntfs_err_t err = op_removexattr_unlocked(vol, mft_no, name);
+    pthread_rwlock_unlock(&vol->vol_rwlock);
+    return err;
 }

@@ -195,7 +195,12 @@ static void test_names_utf16_upcase_8dot3(void) {
     ntfs_upcase_t *up = (ntfs_upcase_t *)malloc(sizeof(*up));
     ntfs_upcase_t *up2 = (ntfs_upcase_t *)malloc(sizeof(*up2));
     uint8_t *raw_up = (uint8_t *)malloc(NTFS_UPCASE_BYTES);
-    TEST_REQUIRE(up != NULL && up2 != NULL && raw_up != NULL);
+    if (!up || !up2 || !raw_up) {
+        free(raw_up);
+        free(up2);
+        free(up);
+        TEST_REQUIRE(false);
+    }
 
     ntfs_upcase_init_default(up);
     TEST_CHECK(ntfs_upcase_is_sane(up));

@@ -113,7 +113,7 @@ static ntfs_err_t verify_and_recover_boot(chkdsk_ctx_t *ctx) {
 
     if (!primary_ok) {
         /* Try standard backup locations: last sector (512 or device_sector_size) and legacy mid-volume */
-        uint64_t candidates[4];
+        uint64_t candidates[5];
         size_t ncand = 0;
         uint32_t ssz = (ctx->device_sector_size >= 512u) ? ctx->device_sector_size : 512u;
         if (ctx->device_size >= ssz) {
@@ -121,6 +121,9 @@ static ntfs_err_t verify_and_recover_boot(chkdsk_ctx_t *ctx) {
         }
         if (ssz != 512u && ctx->device_size >= 512u) {
             candidates[ncand++] = ctx->device_size - 512u;
+        }
+        if (ssz != 4096u && ctx->device_size >= 4096u) {
+            candidates[ncand++] = ctx->device_size - 4096u;
         }
         if (ctx->device_size >= 1024u) {
             candidates[ncand++] = (ctx->device_size / 2ULL) & ~((uint64_t)ssz - 1ULL);
@@ -541,6 +544,11 @@ ntfs_err_t chkdsk_preflight(chkdsk_ctx_t *ctx, bool *out_early_exit) {
                         chkdsk_report_progress(ctx,
                             "Replayed $LogFile before verification (redone=%llu, undone=%llu).",
                             (unsigned long long)redone, (unsigned long long)undone);
+                        if (!ctx->opts.fix && (redone > 0 || undone > 0)) {
+                            chkdsk_add_finding(ctx, 0, CHKDSK_SEV_ERROR, false, NTFS_MFT_LOGFILE,
+                                               "$LogFile had uncheckpointed dirty transactions (redone=%llu, undone=%llu in RO overlay).",
+                                               (unsigned long long)redone, (unsigned long long)undone);
+                        }
                     } else {
                         chkdsk_add_finding(ctx, 0, CHKDSK_SEV_ERROR, ctx->opts.fix, NTFS_MFT_LOGFILE,
                                            "$LogFile replay failed (%s); will reset during finalization.",

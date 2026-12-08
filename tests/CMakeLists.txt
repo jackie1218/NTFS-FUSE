@@ -75,6 +75,26 @@ if(TARGET ntfs-chkdsk)
                 $<TARGET_FILE:ntfs_corrupt>
     )
     set_tests_properties(chkdsk.e2e PROPERTIES LABELS "chkdsk")
+
+    add_executable(test_chkdsk_exhaustive chkdsk/test_chkdsk_exhaustive.c)
+    target_link_libraries(test_chkdsk_exhaustive PRIVATE
+        ntfs_test_common
+        ntfs::libntfs
+        ntfs_compile_opts
+    )
+    if(TARGET ntfs-fuse)
+        add_test(NAME chkdsk.exhaustive
+            COMMAND test_chkdsk_exhaustive
+                    $<TARGET_FILE:ntfs-chkdsk>
+                    $<TARGET_FILE:ntfs-fuse>
+        )
+    else()
+        add_test(NAME chkdsk.exhaustive
+            COMMAND test_chkdsk_exhaustive
+                    $<TARGET_FILE:ntfs-chkdsk>
+        )
+    endif()
+    set_tests_properties(chkdsk.exhaustive PROPERTIES LABELS "chkdsk;exhaustive")
 endif()
 
 # Tier 4a & 4b: Live /dev/fuse Integration & ntfs-3g Interop Tests

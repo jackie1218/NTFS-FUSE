@@ -44,7 +44,9 @@ ntfs_err_t ntfs_attr_parse_hdr(const uint8_t *buf, size_t avail, ntfs_attr_hdr_t
         return NTFS_ERR_CORRUPT;
     }
     if (name_len > 0u) {
-        if (!ntfs_range_ok((size_t)name_off, (size_t)name_len * 2u, (size_t)length)) {
+        size_t min_name_off = (non_res != 0u) ? 0x40u : 0x18u;
+        if ((size_t)name_off < min_name_off ||
+            !ntfs_range_ok((size_t)name_off, (size_t)name_len * 2u, (size_t)length)) {
             return NTFS_ERR_CORRUPT;
         }
     }
@@ -96,7 +98,8 @@ ntfs_err_t ntfs_attr_parse_hdr(const uint8_t *buf, size_t avail, ntfs_attr_hdr_t
 
         bool wants_comp = (low_vcn == 0) &&
                           (cu > 0u || (flags & (NTFS_ATTR_FLAG_COMPRESSED | NTFS_ATTR_FLAG_SPARSE)) != 0u);
-        if (wants_comp && mp_off >= 0x48u && length >= 0x48u) {
+        if (wants_comp && mp_off >= 0x48u && length >= 0x48u &&
+            (name_len == 0u || name_off >= 0x48u)) {
             out->compressed_size = ntfs_le64(buf + 0x40);
             out->has_compressed_size = true;
         }
@@ -1641,7 +1644,10 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
 
     /* Determine available budget in extent 0's home FRS */
     uint8_t *ext0_frs = (uint8_t *)malloc(frs_size);
-    if (ext0_frs == NULL) {
+    uint8_t *orig_ext0_frs = (uint8_t *)malloc(frs_size);
+    if (ext0_frs == NULL || orig_ext0_frs == NULL) {
+        free(ext0_frs);
+        free(orig_ext0_frs);
         free(old_exts);
         free(old_al_buf);
         free(base_frs);
@@ -1655,10 +1661,26 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
         err = ntfs_mft_read_record(vol, ext0_mft, ext0_frs);
         if (err != NTFS_OK) {
             free(ext0_frs);
+            free(orig_ext0_frs);
             free(old_exts);
             free(old_al_buf);
             free(base_frs);
             return err;
+        }
+    }
+    memcpy(orig_ext0_frs, ext0_frs, frs_size);
+
+    /* Remove any old continuation extents (k >= 1) that co-reside in ext0_mft before planning */
+    for (size_t k = 1u; k < old_ext_cnt; ++k) {
+        if (old_exts[k].mft_no == ext0_mft) {
+            ntfs_attr_hdr_t dup_h;
+            size_t dup_o = 0;
+            if (find_attr_in_frs_by_instance_or_vcn(ext0_frs, frs_size, &vol->upcase,
+                                                    attr->type, attr->name_utf16le, attr->name_len,
+                                                    old_exts[k].instance, old_exts[k].low_vcn,
+                                                    &dup_h, &dup_o) == NTFS_OK) {
+                (void)ntfs_frs_delete_attr_at(ext0_frs, frs_size, dup_o);
+            }
         }
     }
 
@@ -1674,6 +1696,7 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
     }
     if (err != NTFS_OK) {
         free(ext0_frs);
+        free(orig_ext0_frs);
         free(old_exts);
         free(old_al_buf);
         free(base_frs);
@@ -1746,6 +1769,7 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
     if (err != NTFS_OK) {
         free(plan);
         free(ext0_frs);
+        free(orig_ext0_frs);
         free(old_exts);
         free(old_al_buf);
         free(base_frs);
@@ -1757,6 +1781,7 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
     if (tmp_frs == NULL) {
         free(plan);
         free(ext0_frs);
+        free(orig_ext0_frs);
         free(old_exts);
         free(old_al_buf);
         free(base_frs);
@@ -1789,12 +1814,16 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
 
     /* Write extent 0 into ext0_frs (if ext0 != base_mft_no, persist it now) */
     uint64_t new_comp_size = attr->compressed_size;
+    bool ext0_written = false;
     if (err == NTFS_OK) {
         err = write_nonresident_extent_in_frs(attr, ext0_frs, frs_size, e0_aoff, plan[0].instance,
                                               plan[0].start_idx, plan[0].run_count,
                                               plan[0].low_vcn, plan[0].high_vcn, &new_comp_size);
         if (err == NTFS_OK && ext0_mft != attr->base_mft_no) {
             err = ntfs_mft_write_record(vol, ext0_mft, ext0_frs);
+            if (err == NTFS_OK) {
+                ext0_written = true;
+            }
         }
     }
 
@@ -1814,6 +1843,19 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
             memcpy(work_base, ext0_frs, frs_size);
         } else {
             memcpy(work_base, base_frs, frs_size);
+            /* Remove any old continuation extents (k >= 1) living in base_mft_no */
+            for (size_t k = 1u; k < old_ext_cnt; ++k) {
+                if (old_exts[k].mft_no == attr->base_mft_no) {
+                    ntfs_attr_hdr_t dup_h;
+                    size_t dup_o = 0;
+                    if (find_attr_in_frs_by_instance_or_vcn(work_base, frs_size, &vol->upcase,
+                                                            attr->type, attr->name_utf16le, attr->name_len,
+                                                            old_exts[k].instance, old_exts[k].low_vcn,
+                                                            &dup_h, &dup_o) == NTFS_OK) {
+                        (void)ntfs_frs_delete_attr_at(work_base, frs_size, dup_o);
+                    }
+                }
+            }
         }
 
         bool need_al = has_al || (plan_cnt > 1u);
@@ -1925,6 +1967,10 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
     }
 
     if (err != NTFS_OK) {
+        /* Roll back ext0_mft on disk if it was already written before base_frs failed */
+        if (ext0_written && ext0_mft != attr->base_mft_no) {
+            (void)ntfs_mft_write_record(vol, ext0_mft, orig_ext0_frs);
+        }
         /* Roll back any newly allocated extension FRSs & non-resident AL clusters */
         for (size_t k = 1u; k < plan_cnt; ++k) {
             if (plan[k].is_new_frs && plan[k].mft_no >= NTFS_FIRST_USER_MFT) {
@@ -1970,6 +2016,7 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
     free(tmp_frs);
     free(plan);
     free(ext0_frs);
+    free(orig_ext0_frs);
     free(old_exts);
     free(old_al_buf);
     free(base_frs);
@@ -2569,11 +2616,6 @@ ntfs_err_t ntfs_attr_truncate(ntfs_attr_handle_t *attr, uint64_t new_size) {
         if (attr->initialized_size > new_size) {
             attr->initialized_size = new_size;
         }
-        /* Zero tail of the new final cluster */
-        uint64_t tail_end = new_clusters * (uint64_t)bpc;
-        if (tail_end > new_size) {
-            (void)zero_runlist_range(attr, new_size, tail_end - new_size);
-        }
 
         err = ntfs_runlist_truncate(&attr->runlist, new_clusters);
         if (err == NTFS_OK) {
@@ -2588,6 +2630,12 @@ ntfs_err_t ntfs_attr_truncate(ntfs_attr_handle_t *attr, uint64_t new_size) {
             attr->data_size = saved_data;
             attr->initialized_size = saved_init;
             return err;
+        }
+
+        /* Zero tail of the new final cluster ONLY AFTER MFT commit (initialized_size <= new_size) */
+        uint64_t tail_end = new_clusters * (uint64_t)bpc;
+        if (tail_end > new_size) {
+            (void)zero_runlist_range(attr, new_size, tail_end - new_size);
         }
 
         /* Now that MFT + $ATTRIBUTE_LIST are committed on disk, free released clusters */
@@ -2688,7 +2736,7 @@ ntfs_err_t ntfs_mft_spill_to_extension(ntfs_volume_t *vol, ntfs_mft_no_t base_mf
         return err;
     }
 
-    /* Select the largest movable attribute in base_frs */
+    /* Select the largest movable attribute in base_frs, preferring non-$INDEX_ROOT */
     ntfs_attr_iter_t it;
     err = ntfs_attr_iter_init(base_frs, frs_size, &it);
     if (err != NTFS_OK) {
@@ -2699,6 +2747,11 @@ ntfs_err_t ntfs_mft_spill_to_extension(ntfs_volume_t *vol, ntfs_mft_no_t base_mf
     ntfs_attr_hdr_t best_hdr;
     memset(&best_hdr, 0, sizeof(best_hdr));
     bool found = false;
+
+    size_t fallback_off = 0;
+    ntfs_attr_hdr_t fallback_hdr;
+    memset(&fallback_hdr, 0, sizeof(fallback_hdr));
+    bool found_fallback = false;
 
     ntfs_attr_hdr_t ahdr;
     size_t aoff = 0;
@@ -2711,11 +2764,25 @@ ntfs_err_t ntfs_mft_spill_to_extension(ntfs_volume_t *vol, ntfs_mft_no_t base_mf
             ahdr.non_resident != 0u && ahdr.lowest_vcn == 0) {
             continue; /* Keep $MFT base $DATA extent in MFT #0 */
         }
+        if (ahdr.type == NTFS_AT_INDEX_ROOT) {
+            if (!found_fallback || ahdr.length > fallback_hdr.length) {
+                fallback_off = aoff;
+                fallback_hdr = ahdr;
+                found_fallback = true;
+            }
+            continue;
+        }
         if (!found || ahdr.length > best_hdr.length) {
             best_off = aoff;
             best_hdr = ahdr;
             found = true;
         }
+    }
+
+    if (!found && found_fallback) {
+        best_off = fallback_off;
+        best_hdr = fallback_hdr;
+        found = true;
     }
 
     if (!found) {

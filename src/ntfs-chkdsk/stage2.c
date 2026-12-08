@@ -658,7 +658,8 @@ static void detect_and_break_cycles(chkdsk_ctx_t *ctx) {
         size_t plen = 0;
         ntfs_mft_no_t cur = start;
         bool handled_self_loop = false;
-        while (cur < n && ctx->frs_info[cur].in_use && ctx->frs_info[cur].is_dir && color[cur] == 0u) {
+        while (cur < n && ctx->frs_info[cur].in_use && ctx->frs_info[cur].is_base &&
+               ctx->frs_info[cur].is_dir && color[cur] == 0u) {
             color[cur] = 1u;
             path[plen++] = cur;
             ntfs_mft_no_t p = parent[cur];
@@ -766,8 +767,117 @@ static ntfs_err_t ensure_found_dir(chkdsk_ctx_t *ctx, ntfs_mft_no_t *found_mft_n
     return NTFS_ERR_NOSPC;
 }
 
-static ntfs_err_t update_frs_fn_and_link(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+/* Update $ATTRIBUTE_LIST to remove old $FILE_NAME entries and register new_inst in base_frs */
+static void sync_fn_in_attr_list(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                 uint8_t *base_frs, uint16_t new_fn_inst) {
+    uint32_t frs_size = vol->boot.mft_record_size;
+    ntfs_attr_hdr_t al_ah;
+    size_t al_off = 0;
+    if (ntfs_frs_find_attr(base_frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_ah, &al_off) != NTFS_OK) {
+        return;
+    }
+
+    ntfs_mft_hdr_t bhdr;
+    if (ntfs_mft_parse_hdr(base_frs, frs_size, &bhdr) != NTFS_OK) {
+        return;
+    }
+    ntfs_mft_ref_t base_ref = NTFS_MAKE_MFT_REF(mft_no, bhdr.sequence_number);
+
+    /* Read current $ATTRIBUTE_LIST bytes */
+    uint8_t *old_al = NULL;
+    size_t old_len = 0;
+    if (!al_ah.non_resident) {
+        old_len = al_ah.value_length;
+        old_al = (uint8_t *)malloc(old_len > 0 ? old_len : 1u);
+        if (old_al != NULL && old_len > 0) {
+            memcpy(old_al, base_frs + al_off + al_ah.value_offset, old_len);
+        }
+    } else {
+        ntfs_attr_handle_t al_h;
+        if (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h) == NTFS_OK) {
+            old_len = (size_t)al_h.data_size;
+            old_al = (uint8_t *)malloc(old_len > 0 ? old_len : 1u);
+            size_t got = 0;
+            if (old_al == NULL || ntfs_attr_pread(&al_h, old_al, old_len, 0, &got) != NTFS_OK || got != old_len) {
+                free(old_al);
+                old_al = NULL;
+            }
+            ntfs_attr_close(&al_h);
+        }
+    }
+    if (old_al == NULL) {
+        return;
+    }
+
+    /* Rebuild $ATTRIBUTE_LIST dropping old NTFS_AT_FILE_NAME entries and inserting the new one in sorted order */
+    uint8_t *new_al = (uint8_t *)malloc(old_len + 32u);
+    if (new_al == NULL) {
+        free(old_al);
+        return;
+    }
+    size_t npos = 0;
+    bool inserted = false;
+    size_t pos = 0;
+    while (pos + 26u <= old_len) {
+        uint32_t etype = ntfs_le32(old_al + pos);
+        uint16_t elen = ntfs_le16(old_al + pos + 4u);
+        if (elen < 26u || (elen & 7u) != 0 || pos + elen > old_len) {
+            break;
+        }
+        if (etype == NTFS_AT_FILE_NAME) {
+            pos += elen;
+            continue;
+        }
+        if (!inserted && etype > NTFS_AT_FILE_NAME) {
+            memset(new_al + npos, 0, 32u);
+            ntfs_put_le32(new_al + npos + 0, NTFS_AT_FILE_NAME);
+            ntfs_put_le16(new_al + npos + 4, 32u);
+            new_al[npos + 6] = 0u;
+            new_al[npos + 7] = 26u;
+            ntfs_put_sle64(new_al + npos + 8, 0);
+            ntfs_put_le64(new_al + npos + 16, base_ref);
+            ntfs_put_le16(new_al + npos + 24, new_fn_inst);
+            npos += 32u;
+            inserted = true;
+        }
+        memcpy(new_al + npos, old_al + pos, elen);
+        npos += elen;
+        pos += elen;
+    }
+    if (!inserted) {
+        memset(new_al + npos, 0, 32u);
+        ntfs_put_le32(new_al + npos + 0, NTFS_AT_FILE_NAME);
+        ntfs_put_le16(new_al + npos + 4, 32u);
+        new_al[npos + 6] = 0u;
+        new_al[npos + 7] = 26u;
+        ntfs_put_sle64(new_al + npos + 8, 0);
+        ntfs_put_le64(new_al + npos + 16, base_ref);
+        ntfs_put_le16(new_al + npos + 24, new_fn_inst);
+        npos += 32u;
+    }
+
+    if (!al_ah.non_resident) {
+        if (ntfs_frs_delete_attr_at(base_frs, frs_size, al_off) == NTFS_OK) {
+            (void)ntfs_frs_insert_resident_attr(base_frs, frs_size, NTFS_AT_ATTRIBUTE_LIST,
+                                                NULL, 0, 0, new_al, npos);
+        }
+    } else {
+        ntfs_attr_handle_t al_h;
+        if (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h) == NTFS_OK) {
+            size_t w = 0;
+            (void)ntfs_attr_truncate(&al_h, npos);
+            (void)ntfs_attr_pwrite(&al_h, new_al, npos, 0, &w);
+            ntfs_attr_close(&al_h);
+        }
+    }
+
+    free(new_al);
+    free(old_al);
+}
+
+static ntfs_err_t update_frs_fn_and_link(chkdsk_ctx_t *ctx, ntfs_mft_no_t mft_no,
                                          const ntfs_file_name_t *new_fn) {
+    ntfs_volume_t *vol = ctx->vol;
     uint32_t frs_size = vol->boot.mft_record_size;
     uint8_t *frs = (uint8_t *)malloc(frs_size);
     if (frs == NULL) {
@@ -779,6 +889,7 @@ static ntfs_err_t update_frs_fn_and_link(ntfs_volume_t *vol, ntfs_mft_no_t mft_n
         return err;
     }
 
+    /* Delete old $FILE_NAME attributes from base FRS */
     ntfs_attr_hdr_t ah;
     size_t aoff = 0;
     while (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_FILE_NAME, NULL, 0, &ah, &aoff) == NTFS_OK) {
@@ -793,8 +904,20 @@ static ntfs_err_t update_frs_fn_and_link(ntfs_volume_t *vol, ntfs_mft_no_t mft_n
     if (err == NTFS_OK) {
         err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_FILE_NAME, NULL, 0,
                                             NTFS_RES_ATTR_INDEXED, fn_buf, fn_len);
+        if (err == NTFS_ERR_NOSPC) {
+            /* Spill another attribute to an extension FRS to make room for $FILE_NAME */
+            if (ntfs_mft_spill_to_extension(vol, mft_no, frs) == NTFS_OK) {
+                ctx->frs_info[mft_no].has_attr_list = true;
+                err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_FILE_NAME, NULL, 0,
+                                                    NTFS_RES_ATTR_INDEXED, fn_buf, fn_len);
+            }
+        }
     }
     if (err == NTFS_OK) {
+        /* Find the newly inserted $FILE_NAME instance tag and sync $ATTRIBUTE_LIST if present */
+        if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_FILE_NAME, NULL, 0, &ah, &aoff) == NTFS_OK) {
+            sync_fn_in_attr_list(vol, mft_no, frs, ah.instance);
+        }
         ntfs_mft_hdr_t hdr;
         if (ntfs_mft_parse_hdr(frs, frs_size, &hdr) == NTFS_OK) {
             hdr.link_count = 1u;
@@ -802,6 +925,44 @@ static ntfs_err_t update_frs_fn_and_link(ntfs_volume_t *vol, ntfs_mft_no_t mft_n
         }
         err = ntfs_mft_write_record(vol, mft_no, frs);
     }
+
+    /* Clean any stale spilled $FILE_NAME attributes from extension FRSs */
+    if (err == NTFS_OK && mft_no < ctx->total_mft_records && ctx->frs_info[mft_no].has_attr_list) {
+        uint8_t *efrs = (uint8_t *)malloc(frs_size);
+        if (efrs != NULL) {
+            for (ntfs_mft_no_t e = 0; e < ctx->total_mft_records; e++) {
+                chkdsk_frs_info_t *ei = &ctx->frs_info[e];
+                if (!ei->in_use || ei->is_base || ei->base_frs != mft_no) {
+                    continue;
+                }
+                if (ntfs_mft_read_record(vol, e, efrs) != NTFS_OK) {
+                    continue;
+                }
+                bool emod = false;
+                while (ntfs_frs_find_attr(efrs, frs_size, NTFS_AT_FILE_NAME, NULL, 0, &ah, &aoff) == NTFS_OK) {
+                    if (ntfs_frs_delete_attr_at(efrs, frs_size, aoff) != NTFS_OK) {
+                        break;
+                    }
+                    emod = true;
+                }
+                if (emod) {
+                    ntfs_mft_hdr_t ehdr;
+                    if (ntfs_mft_parse_hdr(efrs, frs_size, &ehdr) == NTFS_OK &&
+                        ehdr.attrs_offset + 4u <= frs_size &&
+                        ntfs_le32(efrs + ehdr.attrs_offset) == NTFS_AT_END) {
+                        /* Extension FRS is now completely empty -> free it */
+                        (void)ntfs_mft_free_record(vol, e);
+                        ei->in_use = false;
+                        chkdsk_bitmap_clear(&ctx->mft_bitmap, e);
+                    } else {
+                        (void)ntfs_mft_write_record(vol, e, efrs);
+                    }
+                }
+            }
+            free(efrs);
+        }
+    }
+
     free(frs);
     return err;
 }
@@ -881,7 +1042,13 @@ static void recover_orphans(chkdsk_ctx_t *ctx, bool only_forced) {
             fn.parent_dir = found_ref;
             fn.allocated_size = info->has_compressed_size ? info->compressed_size : info->alloc_size;
             fn.data_size = info->data_size;
-            fn.file_attributes = info->file_attrs | (want_dir ? NTFS_FA_DUP_FILE_NAME_INDEX : 0u);
+            fn.file_attributes = info->file_attrs |
+                                 (want_dir ? NTFS_FA_DUP_FILE_NAME_INDEX : 0u) |
+                                 (info->has_view_index ? NTFS_FA_DUP_VIEW_INDEX : 0u);
+            if (!has_orig_name) {
+                fn.ea_or_reparse_tag = info->has_reparse ? info->reparse_tag
+                                                         : (uint32_t)info->packed_ea_size;
+            }
             fn.creation_time = info->cr_time;
             fn.mtime = info->mtime;
             fn.ctime = info->ctime;
@@ -921,7 +1088,7 @@ static void recover_orphans(chkdsk_ctx_t *ctx, bool only_forced) {
             }
 
             ntfs_mft_ref_t child_ref = NTFS_MAKE_MFT_REF(i, info->seq_no);
-            bool fixed = (update_frs_fn_and_link(ctx->vol, i, &fn) == NTFS_OK &&
+            bool fixed = (update_frs_fn_and_link(ctx, i, &fn) == NTFS_OK &&
                           ntfs_dir_insert(ctx->vol, found_dir_no, child_ref, &fn, false) == NTFS_OK);
             if (fixed) {
                 info->indexed = true;

@@ -372,7 +372,8 @@ ntfs_err_t ntfs_mft_write_record(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
 
 static ntfs_err_t find_free_mft_bit(ntfs_attr_handle_t *bmp_attr,
                                     uint64_t max_records,
-                                    ntfs_mft_no_t *out_mft_no) {
+                                    ntfs_mft_no_t *out_mft_no,
+                                    unsigned *out_free_count_up_to_4) {
     uint64_t total_bits = bmp_attr->data_size * 8ULL;
     if (max_records > 0u && total_bits > max_records) {
         total_bits = max_records;
@@ -380,6 +381,8 @@ static ntfs_err_t find_free_mft_bit(ntfs_attr_handle_t *bmp_attr,
 
     uint8_t chunk[4096];
     uint64_t byte_off = NTFS_FIRST_USER_MFT / 8ULL;
+    unsigned found_cnt = 0u;
+    ntfs_mft_no_t first_free = 0u;
 
     while (byte_off * 8ULL < total_bits) {
         size_t nread = 0;
@@ -400,17 +403,30 @@ static ntfs_err_t find_free_mft_bit(ntfs_attr_handle_t *bmp_attr,
                     continue;
                 }
                 if (idx >= total_bits) {
-                    return NTFS_ERR_NOSPC;
+                    goto done;
                 }
                 if ((chunk[i] & (uint8_t)(1u << bit)) == 0u) {
-                    *out_mft_no = idx;
-                    return NTFS_OK;
+                    if (found_cnt == 0u) {
+                        first_free = idx;
+                    }
+                    found_cnt++;
+                    if (out_free_count_up_to_4 == NULL || found_cnt >= 4u) {
+                        goto done;
+                    }
                 }
             }
         }
         byte_off += (uint64_t)nread;
     }
 
+done:
+    if (out_free_count_up_to_4 != NULL) {
+        *out_free_count_up_to_4 = found_cnt;
+    }
+    if (found_cnt > 0u) {
+        *out_mft_no = first_free;
+        return NTFS_OK;
+    }
     return NTFS_ERR_NOSPC;
 }
 
@@ -440,11 +456,12 @@ static ntfs_err_t set_mft_bitmap_bit(ntfs_attr_handle_t *bmp_attr,
 }
 
 /*
- * Per-thread re-entrancy guard for vol->mft_alloc_lock: prevents self-deadlock
- * when $MFT:$BITMAP pwrite spills MFT #0 and calls ntfs_mft_alloc_record or
- * ntfs_mft_free_record on the same thread.
+ * Per-thread re-entrancy guards for vol->mft_alloc_lock and ntfs_mft_expand:
+ * prevents self-deadlock and infinite recursion when $MFT expansion or
+ * $MFT:$BITMAP pwrite spills MFT #0 and re-enters ntfs_mft_alloc_record.
  */
 static _Thread_local unsigned g_mft_alloc_lock_depth = 0u;
+static _Thread_local bool     g_in_mft_expand = false;
 
 static void mft_alloc_lock_enter(ntfs_volume_t *vol) {
     if (g_mft_alloc_lock_depth == 0u) {
@@ -483,20 +500,33 @@ ntfs_err_t ntfs_mft_alloc_record(ntfs_volume_t *vol, uint16_t flags,
     }
 
     ntfs_mft_no_t mft_no = 0;
-    err = find_free_mft_bit(&bmp, vol->mft_record_count, &mft_no);
-    if (err == NTFS_ERR_NOSPC) {
+    unsigned free_cnt = 0u;
+    err = find_free_mft_bit(&bmp, vol->mft_record_count, &mft_no,
+                            g_in_mft_expand ? NULL : &free_cnt);
+
+    /*
+     * Proactively expand $MFT when < 4 free user slots remain (outside expansion)
+     * so MFT #0 always has spare slots if it spills during expansion, and NEVER
+     * recurse into ntfs_mft_expand when already expanding.
+     */
+    if (!g_in_mft_expand && (err == NTFS_ERR_NOSPC || (err == NTFS_OK && free_cnt < 4u))) {
+        bool had_slot = (err == NTFS_OK);
         ntfs_attr_close(&bmp);
-        err = ntfs_mft_expand(vol, 16u);
-        if (err != NTFS_OK) {
+
+        g_in_mft_expand = true;
+        ntfs_err_t exp_err = ntfs_mft_expand(vol, 16u);
+        g_in_mft_expand = false;
+
+        if (exp_err != NTFS_OK && !had_slot) {
             mft_alloc_lock_leave(vol);
-            return err;
+            return exp_err;
         }
         err = ntfs_attr_open(vol, NTFS_MFT_MFT, NTFS_AT_BITMAP, NULL, 0u, &bmp);
         if (err != NTFS_OK) {
             mft_alloc_lock_leave(vol);
             return err;
         }
-        err = find_free_mft_bit(&bmp, vol->mft_record_count, &mft_no);
+        err = find_free_mft_bit(&bmp, vol->mft_record_count, &mft_no, NULL);
     }
 
     if (err != NTFS_OK) {

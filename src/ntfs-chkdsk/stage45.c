@@ -100,13 +100,16 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
 }
 
 ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings) {
-    /* 1. Reconstruct $MFT:$BITMAP */
-    (void)verify_and_sync_bitmap_attr(ctx, NTFS_MFT_MFT, NTFS_AT_BITMAP, "$MFT",
-                                      &ctx->mft_bitmap, NULL, false, report_findings);
-
-    /* 2. Reconstruct Volume $Bitmap (OR-merging bad_bitmap without mutating vol_bitmap) */
+    /* 1. Reconstruct Volume $Bitmap FIRST and init vol->alloc in /F mode so truncated $MFT:$BITMAP can grow */
     (void)verify_and_sync_bitmap_attr(ctx, NTFS_MFT_BITMAP, NTFS_AT_DATA, "Volume $Bitmap",
                                       &ctx->vol_bitmap, &ctx->bad_bitmap, true, report_findings);
+    if (ctx->opts.fix && ctx->vol->alloc == NULL) {
+        (void)ntfs_alloc_init(ctx->vol, ctx->vol->opts.mft_zone_tier, &ctx->vol->alloc);
+    }
+
+    /* 2. Reconstruct $MFT:$BITMAP */
+    (void)verify_and_sync_bitmap_attr(ctx, NTFS_MFT_MFT, NTFS_AT_BITMAP, "$MFT",
+                                      &ctx->mft_bitmap, NULL, false, report_findings);
     return NTFS_OK;
 }
 
@@ -125,6 +128,9 @@ static void reload_bitmap_from_attr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
 }
 
 ntfs_err_t chkdsk_post_stage3_system(chkdsk_ctx_t *ctx) {
+    /* Re-discover $Extend children in case Stage 2 rebuilt a corrupt $Extend $I30 */
+    (void)ntfs_extend_init(ctx->vol);
+
     /* 1. $UsnJrnl verification */
     if (ctx->vol->extend_usnjrnl_mft != 0 &&
         (ctx->vol->vol_info.flags & NTFS_VOL_DELETE_USN_UNDERWAY) == 0) {
@@ -227,7 +233,27 @@ ntfs_err_t chkdsk_post_stage3_system(chkdsk_ctx_t *ctx) {
         if (ctx->vol->alloc != NULL) {
             (void)ntfs_alloc_flush(ctx->vol->alloc);
         }
-        reload_bitmap_from_attr(ctx->vol, NTFS_MFT_BITMAP, NTFS_AT_DATA, &ctx->vol_bitmap);
+        /*
+         * Reload on-disk $Bitmap into ctx->vol_bitmap to pick up Stage 2-3 allocations,
+         * while preserving live-file-only ownership on bad_bitmap clusters so /B can
+         * cleanly free previously-bad non-live clusters without freeing live files.
+         */
+        chkdsk_bitmap_t disk_copy;
+        if (chkdsk_bitmap_init(&disk_copy, ctx->vol_bitmap.nbits) == NTFS_OK) {
+            reload_bitmap_from_attr(ctx->vol, NTFS_MFT_BITMAP, NTFS_AT_DATA, &disk_copy);
+            for (uint64_t c = 0; c < ctx->vol_bitmap.nbits; c++) {
+                if (!chkdsk_bitmap_get(&ctx->bad_bitmap, c)) {
+                    if (chkdsk_bitmap_get(&disk_copy, c)) {
+                        chkdsk_bitmap_set(&ctx->vol_bitmap, c);
+                    } else {
+                        chkdsk_bitmap_clear(&ctx->vol_bitmap, c);
+                    }
+                }
+            }
+            chkdsk_bitmap_free(&disk_copy);
+        } else {
+            reload_bitmap_from_attr(ctx->vol, NTFS_MFT_BITMAP, NTFS_AT_DATA, &ctx->vol_bitmap);
+        }
         reload_bitmap_from_attr(ctx->vol, NTFS_MFT_MFT, NTFS_AT_BITMAP, &ctx->mft_bitmap);
     } else {
         (void)chkdsk_sync_bitmaps(ctx, true);
@@ -336,8 +362,25 @@ static ntfs_err_t replace_single_cluster_in_frs(chkdsk_ctx_t *ctx, ntfs_mft_no_t
             err = ntfs_runlist_merge(&rl, &rep);
         }
         if (err == NTFS_OK) {
+            /* Shift runlist by lowest_vcn so ntfs_runlist_encode doesn't prepend a bogus hole on ext FRS */
+            ntfs_runlist_t shifted;
+            ntfs_runlist_init(&shifted);
+            if (ah.lowest_vcn > 0 && rl.count > 0) {
+                err = ntfs_runlist_reserve(&shifted, rl.count);
+                for (size_t ri = 0; ri < rl.count && err == NTFS_OK; ri++) {
+                    if (rl.runs[ri].vcn < ah.lowest_vcn) {
+                        err = NTFS_ERR_CORRUPT;
+                    } else {
+                        err = ntfs_runlist_append(&shifted, rl.runs[ri].vcn - ah.lowest_vcn,
+                                                  rl.runs[ri].lcn, rl.runs[ri].len);
+                    }
+                }
+            }
+            const ntfs_runlist_t *enc_rl = (ah.lowest_vcn > 0 && rl.count > 0) ? &shifted : &rl;
             size_t mp_len = 0;
-            err = ntfs_runlist_encode(&rl, 0, rl.count, NULL, 0, &mp_len);
+            if (err == NTFS_OK) {
+                err = ntfs_runlist_encode(enc_rl, 0, enc_rl->count, NULL, 0, &mp_len);
+            }
             if (err == NTFS_OK) {
                 uint32_t new_len = (uint32_t)NTFS_ALIGN8((size_t)ah.mapping_pairs_offset + mp_len);
                 uint32_t old_len = ah.length;
@@ -352,10 +395,14 @@ static ntfs_err_t replace_single_cluster_in_frs(chkdsk_ctx_t *ctx, ntfs_mft_no_t
                     ntfs_put_le32(frs + aoff + 4u, new_len);
                     memset(frs + aoff + ah.mapping_pairs_offset, 0, new_len - ah.mapping_pairs_offset);
                     size_t w = 0;
-                    err = ntfs_runlist_encode(&rl, 0, rl.count,
+                    err = ntfs_runlist_encode(enc_rl, 0, enc_rl->count,
                                               frs + aoff + ah.mapping_pairs_offset,
                                               new_len - ah.mapping_pairs_offset, &w);
                     if (err == NTFS_OK) {
+                        ntfs_vcn_t new_hi = (rl.count == 0)
+                                          ? (ah.lowest_vcn - 1)
+                                          : (rl.runs[rl.count - 1].vcn + (ntfs_vcn_t)rl.runs[rl.count - 1].len - 1);
+                        ntfs_put_sle64(frs + aoff + 0x18u, new_hi);
                         ntfs_put_le32(frs + 0x18u, (uint32_t)((int64_t)used + delta));
                         err = ntfs_mft_write_record(ctx->vol, mft_no, frs);
                         if (err == NTFS_OK && attr_type == NTFS_AT_INDEX_ALLOCATION &&
@@ -367,6 +414,7 @@ static ntfs_err_t replace_single_cluster_in_frs(chkdsk_ctx_t *ctx, ntfs_mft_no_t
                     err = NTFS_ERR_NOSPC;
                 }
             }
+            ntfs_runlist_free(&shifted);
         }
         ntfs_runlist_free(&rep);
         ntfs_runlist_free(&rl);
@@ -482,10 +530,12 @@ ntfs_err_t chkdsk_stage45(chkdsk_ctx_t *ctx) {
                                         memcmp(cbuf, vbuf, clus_sz) == 0) {
                                         if (replace_single_cluster_in_frs(ctx, i, ah.type, aname,
                                                                           ah.name_length, vcn, new_lcn) == NTFS_OK) {
-                                            (void)ntfs_badclus_mark(ctx->vol, lcn, 1ULL);
-                                            chkdsk_bitmap_set(&ctx->bad_bitmap, (uint64_t)lcn);
-                                            bitmap_dirty = true;
-                                            fixed = true;
+                                            if (ntfs_badclus_mark(ctx->vol, lcn, 1ULL) == NTFS_OK) {
+                                                chkdsk_bitmap_set(&ctx->bad_bitmap, (uint64_t)lcn);
+                                                chkdsk_bitmap_clear(&ctx->vol_bitmap, (uint64_t)lcn);
+                                                bitmap_dirty = true;
+                                                fixed = true;
+                                            }
                                         } else {
                                             chkdsk_bitmap_clear(&ctx->vol_bitmap, (uint64_t)new_lcn);
                                             break;

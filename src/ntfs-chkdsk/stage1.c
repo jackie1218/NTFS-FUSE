@@ -304,6 +304,35 @@ static uint64_t alloc_chunk_from_ground_truth(chkdsk_ctx_t *ctx, uint64_t want,
     return 0;
 }
 
+/* Encode a single extent runlist whose VCNs start at `lowest_vcn` (avoiding bogus leading holes!) */
+static ntfs_err_t encode_extent_runlist(const ntfs_runlist_t *rl, ntfs_vcn_t lowest_vcn,
+                                        uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    if (lowest_vcn == 0 || rl->count == 0) {
+        return ntfs_runlist_encode(rl, 0, rl->count, out_buf, out_cap, out_len);
+    }
+    ntfs_runlist_t shifted;
+    ntfs_runlist_init(&shifted);
+    ntfs_err_t err = ntfs_runlist_reserve(&shifted, rl->count);
+    if (err != NTFS_OK) {
+        return err;
+    }
+    for (size_t i = 0; i < rl->count; i++) {
+        if (rl->runs[i].vcn < lowest_vcn) {
+            ntfs_runlist_free(&shifted);
+            return NTFS_ERR_CORRUPT;
+        }
+        err = ntfs_runlist_append(&shifted, rl->runs[i].vcn - lowest_vcn,
+                                  rl->runs[i].lcn, rl->runs[i].len);
+        if (err != NTFS_OK) {
+            ntfs_runlist_free(&shifted);
+            return err;
+        }
+    }
+    err = ntfs_runlist_encode(&shifted, 0, shifted.count, out_buf, out_cap, out_len);
+    ntfs_runlist_free(&shifted);
+    return err;
+}
+
 /* Update a non-resident attribute's runlist inside an FRS in-place */
 static ntfs_err_t rewrite_frs_attr_runlist(uint8_t *frs, size_t frs_size,
                                            size_t attr_off,
@@ -315,7 +344,7 @@ static ntfs_err_t rewrite_frs_attr_runlist(uint8_t *frs, size_t frs_size,
     }
 
     size_t mp_len = 0;
-    err = ntfs_runlist_encode(rl, 0, rl->count, NULL, 0, &mp_len);
+    err = encode_extent_runlist(rl, ah.lowest_vcn, NULL, 0, &mp_len);
     if (err != NTFS_OK) {
         return err;
     }
@@ -344,15 +373,16 @@ static ntfs_err_t rewrite_frs_attr_runlist(uint8_t *frs, size_t frs_size,
     ntfs_put_le32(frs + attr_off + 4u, new_attr_len);
     memset(frs + attr_off + ah.mapping_pairs_offset, 0, new_attr_len - ah.mapping_pairs_offset);
     size_t written = 0;
-    err = ntfs_runlist_encode(rl, 0, rl->count,
-                              frs + attr_off + ah.mapping_pairs_offset,
-                              new_attr_len - ah.mapping_pairs_offset, &written);
+    err = encode_extent_runlist(rl, ah.lowest_vcn,
+                                frs + attr_off + ah.mapping_pairs_offset,
+                                new_attr_len - ah.mapping_pairs_offset, &written);
     if (err != NTFS_OK) {
         return err;
     }
 
-    uint64_t total_clus = ntfs_runlist_total_clusters(rl);
-    ntfs_vcn_t new_highest = (total_clus == 0) ? -1 : (ah.lowest_vcn + (ntfs_vcn_t)total_clus - 1);
+    ntfs_vcn_t new_highest = (rl->count == 0)
+                           ? (ah.lowest_vcn - 1)
+                           : (rl->runs[rl->count - 1].vcn + (ntfs_vcn_t)rl->runs[rl->count - 1].len - 1);
     ntfs_put_sle64(frs + attr_off + 0x18u, new_highest);
 
     uint32_t new_used = (uint32_t)((int64_t)bytes_in_use + delta);
@@ -440,6 +470,10 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
                     ntfs_io_pread(ctx->active_io, verify, chunk_bytes, dst_off) != NTFS_OK ||
                     memcmp(buf, verify, chunk_bytes) != 0 ||
                     ntfs_runlist_append(&replacement, cl->vcn + (ntfs_vcn_t)copied, dst_lcn, got) != NTFS_OK) {
+                    /* Release the failed chunk that wasn't appended to replacement */
+                    for (uint64_t k = 0; k < got; k++) {
+                        chkdsk_bitmap_clear(&ctx->vol_bitmap, (uint64_t)dst_lcn + k);
+                    }
                     copy_ok = false;
                     break;
                 }
@@ -460,20 +494,37 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
                                             &rl) == NTFS_OK &&
                         ntfs_runlist_merge(&rl, &replacement) == NTFS_OK) {
                         ntfs_err_t rw_err = rewrite_frs_attr_runlist(frs, frs_size, aoff, &rl);
-                        if (rw_err == NTFS_ERR_NOSPC && ctx->frs_info[cl->owner_frs].is_base) {
-                            /* Spill an attribute to an extension FRS to make room for grown mapping pairs */
-                            if (ntfs_mft_spill_to_extension(ctx->vol, cl->owner_frs, frs) == NTFS_OK &&
-                                find_nonres_attr_for_vcn(frs, frs_size, cl->attr_type,
-                                                         cl->attr_name_len > 0 ? cl->attr_name : NULL,
-                                                         cl->attr_name_len, cl->vcn, &ah, &aoff) == NTFS_OK) {
-                                rw_err = rewrite_frs_attr_runlist(frs, frs_size, aoff, &rl);
-                            }
-                        }
                         if (rw_err == NTFS_OK &&
                             ntfs_mft_write_record(ctx->vol, cl->owner_frs, frs) == NTFS_OK) {
                             resolved = true;
+                        } else if (rw_err == NTFS_ERR_NOSPC) {
+                            /* Persist via multi-extent ntfs_attr_persist_nonresident (works for base & extension FRS) */
+                            ntfs_mft_no_t base_no = ctx->frs_info[cl->owner_frs].is_base
+                                                  ? cl->owner_frs : ctx->frs_info[cl->owner_frs].base_frs;
+                            ntfs_attr_handle_t full_attr;
+                            if (ntfs_attr_open(ctx->vol, base_no, cl->attr_type,
+                                               cl->attr_name_len > 0 ? cl->attr_name : NULL,
+                                               cl->attr_name_len, &full_attr) == NTFS_OK) {
+                                if (ntfs_runlist_merge(&full_attr.runlist, &replacement) == NTFS_OK &&
+                                    ntfs_attr_persist_nonresident(&full_attr) == NTFS_OK) {
+                                    resolved = true;
+                                    ctx->frs_info[base_no].has_attr_list = true;
+                                }
+                                ntfs_attr_close(&full_attr);
+                            }
+                        }
+                        if (resolved) {
                             cl->resolved = true;
                             ctx->stat_crosslinks_resolved++;
+                            if (ctx->vol->alloc != NULL) {
+                                for (size_t rr = 0; rr < replacement.count; rr++) {
+                                    if (replacement.runs[rr].lcn != NTFS_LCN_HOLE) {
+                                        (void)ntfs_bitmap_mark_range(ctx->vol->alloc,
+                                                                     replacement.runs[rr].lcn,
+                                                                     replacement.runs[rr].len, true);
+                                    }
+                                }
+                            }
                             if (cl->attr_type == NTFS_AT_INDEX_ALLOCATION && ctx->vol->indx_cache != NULL) {
                                 ntfs_indx_cache_invalidate_all(ctx->vol->indx_cache);
                             }
@@ -792,6 +843,26 @@ ntfs_err_t chkdsk_stage1(chkdsk_ctx_t *ctx) {
             continue;
         }
 
+        /* Validate attrs_offset before touching attributes so corrupt header never gets clobbered */
+        size_t usa_end = (size_t)hdr.usa_offset + (size_t)hdr.usa_count * 2u;
+        if (hdr.attrs_offset < usa_end || (hdr.attrs_offset & 7u) != 0 ||
+            hdr.attrs_offset >= frs_size - 4u) {
+            info->corrupt = true;
+            bool fixed = false;
+            if (i >= NTFS_FIRST_USER_MFT && ctx->opts.fix) {
+                if (ntfs_mft_init_record(frs, frs_size, i, (uint16_t)(hdr.sequence_number + 1u), 0u, 0ULL) == NTFS_OK) {
+                    ntfs_put_le16(frs + 0x16u, 0u);
+                    if (ntfs_mft_write_record(ctx->vol, i, frs) == NTFS_OK) {
+                        fixed = true;
+                    }
+                }
+            }
+            chkdsk_add_finding(ctx, 1, (i < 16u) ? CHKDSK_SEV_FATAL : CHKDSK_SEV_ERROR,
+                               fixed, i, "FRS %llu has invalid attrs_offset (%u).",
+                               (unsigned long long)i, (unsigned)hdr.attrs_offset);
+            continue;
+        }
+
         bool dirty = false;
 
         if (hdr.bytes_allocated != frs_size) {
@@ -834,13 +905,31 @@ ntfs_err_t chkdsk_stage1(chkdsk_ctx_t *ctx) {
         info->is_system = (i <= NTFS_MFT_RESERVED_END) || ((hdr.flags & NTFS_MFT_REC_IS_SYSTEM) != 0);
         chkdsk_bitmap_set(&ctx->mft_bitmap, i);
 
-        /* Pre-scan for $REPARSE_POINT and $ATTRIBUTE_LIST so size checks honor WOF/cloud/multi-extent */
-        ntfs_attr_hdr_t dummy_ah;
-        size_t dummy_off = 0;
-        bool has_reparse_in_frs = (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_REPARSE_POINT,
-                                                      NULL, 0, &dummy_ah, &dummy_off) == NTFS_OK);
-        bool has_al_in_frs = (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST,
-                                                 NULL, 0, &dummy_ah, &dummy_off) == NTFS_OK);
+        /* Pre-scan directly from attrs_offset to NTFS_AT_END (independent of bytes_in_use!) */
+        bool has_reparse_in_frs = false;
+        bool has_al_in_frs = false;
+        {
+            size_t poff = hdr.attrs_offset;
+            while (poff + 4u <= frs_size) {
+                uint32_t ptype = ntfs_le32(frs + poff);
+                if (ptype == NTFS_AT_END) {
+                    break;
+                }
+                if (poff + 8u > frs_size) {
+                    break;
+                }
+                uint32_t plen = ntfs_le32(frs + poff + 4u);
+                if (plen < 16u || (plen & 7u) != 0 || poff + plen > frs_size - 4u) {
+                    break;
+                }
+                if (ptype == NTFS_AT_REPARSE_POINT) {
+                    has_reparse_in_frs = true;
+                } else if (ptype == NTFS_AT_ATTRIBUTE_LIST) {
+                    has_al_in_frs = true;
+                }
+                poff += plen;
+            }
+        }
         if (has_al_in_frs) {
             info->has_attr_list = true;
         }
@@ -937,6 +1026,7 @@ ntfs_err_t chkdsk_stage1(chkdsk_ctx_t *ctx) {
                     }
                 } else if (ah.type == NTFS_AT_ATTRIBUTE_LIST) {
                     has_attr_list = true;
+                    info->has_attr_list = true;
                     attr_list_off = off;
                     attr_list_hdr = ah;
                 } else if (ah.type == NTFS_AT_FILE_NAME) {
@@ -979,6 +1069,7 @@ ntfs_err_t chkdsk_stage1(chkdsk_ctx_t *ctx) {
                 /* Non-resident attribute */
                 if (ah.type == NTFS_AT_ATTRIBUTE_LIST) {
                     has_attr_list = true;
+                    info->has_attr_list = true;
                     attr_list_off = off;
                     attr_list_hdr = ah;
                 } else if (ah.type == NTFS_AT_REPARSE_POINT) {
@@ -1066,8 +1157,8 @@ ntfs_err_t chkdsk_stage1(chkdsk_ctx_t *ctx) {
             off += ah.length;
         }
 
-        /* Handle instance tags safely without corrupting $ATTRIBUTE_LIST */
-        if (true_dup_inst && !has_al_in_frs) {
+        /* Handle instance tags safely without corrupting base $ATTRIBUTE_LIST */
+        if (true_dup_inst && info->is_base && !has_al_in_frs) {
             uint16_t next_id = 0;
             size_t roff = hdr.attrs_offset;
             while (roff + 4u <= frs_size && ntfs_le32(frs + roff) != NTFS_AT_END) {
@@ -1263,20 +1354,26 @@ ntfs_err_t chkdsk_stage1(chkdsk_ctx_t *ctx) {
 
     free(frs);
 
+    /*
+     * In /F mode, sync verified Stage 1 bitmaps & init vol->alloc BEFORE resolve_crosslinks
+     * so any NOSPC spill via ntfs_attr_persist_nonresident allocates from verified bitmaps!
+     */
+    if (ctx->opts.fix) {
+        (void)chkdsk_sync_bitmaps(ctx, true);
+        if (ctx->vol->alloc == NULL) {
+            (void)ntfs_alloc_init(ctx->vol, ctx->vol->opts.mft_zone_tier, &ctx->vol->alloc);
+        }
+    }
+
     /* Post-scan 2: Copy-on-resolve cross-linked clusters */
     err = resolve_crosslinks(ctx);
     if (err != NTFS_OK) {
         return err;
     }
 
-    /*
-     * In /F mode, synchronize the verified Stage 1 bitmaps to disk and initialize
-     * vol->alloc from the verified $Bitmap BEFORE Stages 2-3 can allocate clusters.
-     */
     if (ctx->opts.fix) {
-        (void)chkdsk_sync_bitmaps(ctx, true);
-        if (ctx->vol->alloc == NULL) {
-            (void)ntfs_alloc_init(ctx->vol, ctx->vol->opts.mft_zone_tier, &ctx->vol->alloc);
+        if (ctx->vol->alloc != NULL) {
+            (void)ntfs_alloc_flush(ctx->vol->alloc);
         }
         /* Deferred on-disk $UpCase repair (now that vol->alloc is initialized from verified $Bitmap) */
         if (ctx->need_upcase_repair) {

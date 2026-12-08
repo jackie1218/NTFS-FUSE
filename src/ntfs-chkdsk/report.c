@@ -250,7 +250,12 @@ void chkdsk_report_summary(const chkdsk_ctx_t *ctx, chkdsk_exit_code_t exit_code
     if (ctx->boot.bytes_per_cluster > 0) {
         total_disk_kb = (ctx->boot.total_clusters * (uint64_t)ctx->boot.bytes_per_cluster) / 1024ULL;
     }
-    uint64_t used_clusters = chkdsk_bitmap_count_set(&ctx->vol_bitmap);
+    uint64_t used_clusters = 0;
+    for (uint64_t c = 0; c < ctx->boot.total_clusters; c++) {
+        if (chkdsk_bitmap_get(&ctx->vol_bitmap, c) || chkdsk_bitmap_get(&ctx->bad_bitmap, c)) {
+            used_clusters++;
+        }
+    }
     uint64_t avail_clusters = (ctx->boot.total_clusters > used_clusters)
                             ? (ctx->boot.total_clusters - used_clusters) : 0ULL;
     uint64_t avail_kb = (avail_clusters * (uint64_t)ctx->boot.bytes_per_cluster) / 1024ULL;

@@ -363,7 +363,44 @@ int chkdsk_undo_rollback(const char *undo_path, const char *target_path) {
         return CHKDSK_EXIT_COULD_NOT_CHK;
     }
 
-    /* Validate target volume serial (read-only) before opening target O_RDWR */
+    /* Refuse rollback if target is currently mounted read-write */
+    {
+        struct stat st_target;
+        if (stat(target_path, &st_target) != 0) {
+            fprintf(stderr, "Error: Cannot stat target '%s': %s\n", target_path, strerror(errno));
+            close(ufd);
+            return CHKDSK_EXIT_COULD_NOT_CHK;
+        }
+        FILE *mfp = fopen("/proc/self/mounts", "r");
+        if (mfp != NULL) {
+            char line[1024];
+            while (fgets(line, sizeof(line), mfp) != NULL) {
+                char dev[512], mnt[512], fstype[64], mopts[256];
+                if (sscanf(line, "%511s %511s %63s %255s", dev, mnt, fstype, mopts) < 4) {
+                    continue;
+                }
+                struct stat st_dev;
+                if (stat(dev, &st_dev) != 0) {
+                    continue;
+                }
+                bool match = (S_ISBLK(st_target.st_mode) && S_ISBLK(st_dev.st_mode) &&
+                              st_target.st_rdev == st_dev.st_rdev) ||
+                             (S_ISREG(st_target.st_mode) && S_ISREG(st_dev.st_mode) &&
+                              st_target.st_dev == st_dev.st_dev && st_target.st_ino == st_dev.st_ino);
+                if (match && (strncmp(mopts, "rw", 2) == 0 || strstr(mopts, ",rw") != NULL)) {
+                    fprintf(stderr, "Error: Refusing rollback while target '%s' is mounted read-write at '%s'.\n",
+                            target_path, mnt);
+                    fclose(mfp);
+                    close(ufd);
+                    return CHKDSK_EXIT_COULD_NOT_CHK;
+                }
+            }
+            fclose(mfp);
+        }
+    }
+
+    /* Validate target volume serial & size (read-only) before opening target O_RDWR */
+    uint64_t target_size = 0;
     {
         int rfd = open(target_path, O_RDONLY);
         if (rfd < 0) {
@@ -372,11 +409,14 @@ int chkdsk_undo_rollback(const char *undo_path, const char *target_path) {
             close(ufd);
             return CHKDSK_EXIT_COULD_NOT_CHK;
         }
-        struct stat st_t;
+        off_t end_off = lseek(rfd, 0, SEEK_END);
+        if (end_off > 0) {
+            target_size = (uint64_t)end_off;
+        }
         uint8_t sec0[512];
-        if (fstat(rfd, &st_t) == 0 && pread_all_fd(rfd, sec0, sizeof(sec0), 0) == NTFS_OK) {
+        if (pread_all_fd(rfd, sec0, sizeof(sec0), 0) == NTFS_OK) {
             ntfs_boot_t tboot;
-            uint64_t tsz = (st_t.st_size > 0) ? (uint64_t)st_t.st_size : UINT64_MAX;
+            uint64_t tsz = (target_size > 0) ? target_size : UINT64_MAX;
             if (ntfs_boot_parse(sec0, sizeof(sec0), tsz, &tboot) == NTFS_OK &&
                 undo_serial != 0ULL && tboot.volume_serial_number != undo_serial) {
                 fprintf(stderr, "Error: Target volume serial (0x%016llx) does not match undo log (0x%016llx).\n",
@@ -390,19 +430,21 @@ int chkdsk_undo_rollback(const char *undo_path, const char *target_path) {
         close(rfd);
     }
 
-    /* Pass 1: Scan records AND verify ALL record CRC32Cs read-only BEFORE writing to target */
+    /* Pass 1: Scan records AND verify ALL record CRC32Cs & bounds read-only BEFORE writing to target */
     undo_rec_index_t *recs = NULL;
     size_t rec_count = 0;
     size_t rec_cap = 0;
     uint64_t pos = UNDO_HDR_SIZE;
     uint8_t *buf = NULL;
     size_t buf_cap = 0;
+    bool saw_footer = false;
 
     while (pos < file_size) {
         if (file_size - pos >= UNDO_FTR_SIZE) {
             uint8_t peek[8];
             if (pread_all_fd(ufd, peek, 8, pos) == NTFS_OK &&
                 memcmp(peek, UNDO_MAGIC_FTR, 8) == 0) {
+                saw_footer = true;
                 break;
             }
         }
@@ -423,6 +465,18 @@ int chkdsk_undo_rollback(const char *undo_path, const char *target_path) {
             fprintf(stderr, "Warning: Truncated trailing record in undo log at offset %llu; stopping scan.\n",
                     (unsigned long long)pos);
             break;
+        }
+
+        uint64_t target_end = 0;
+        if (!ntfs_add_u64(target_off, length, &target_end) ||
+            (target_size > 0 && target_end > target_size)) {
+            fprintf(stderr, "Error: Undo record %zu target range [%llu..%llu) exceeds target size %llu.\n",
+                    rec_count, (unsigned long long)target_off, (unsigned long long)target_end,
+                    (unsigned long long)target_size);
+            free(buf);
+            free(recs);
+            close(ufd);
+            return CHKDSK_EXIT_COULD_NOT_CHK;
         }
 
         if (length > buf_cap) {
@@ -464,6 +518,14 @@ int chkdsk_undo_rollback(const char *undo_path, const char *target_path) {
         recs[rec_count].crc32c = rec_crc;
         rec_count++;
         pos = next_pos;
+    }
+
+    if (rec_count == 0 && pos < file_size && !saw_footer) {
+        fprintf(stderr, "Error: Undo log contains unparseable data with 0 valid records.\n");
+        free(buf);
+        free(recs);
+        close(ufd);
+        return CHKDSK_EXIT_COULD_NOT_CHK;
     }
 
     int tfd = open(target_path, O_RDWR);

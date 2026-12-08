@@ -371,15 +371,16 @@ ntfs_err_t ntfs_usn_append_v2(ntfs_volume_t *vol, ntfs_mft_ref_t file_ref,
                 uint64_t delta = (max_info.allocation_delta > 0u)
                                      ? max_info.allocation_delta
                                      : (max_info.maximum_size / 4u);
-                if (delta < NTFS_USN_PAGE_SIZE) {
-                    delta = NTFS_USN_PAGE_SIZE;
+                uint32_t bpc = vol->boot.bytes_per_cluster;
+                uint64_t min_delta = (bpc > NTFS_USN_PAGE_SIZE) ? (uint64_t)bpc : NTFS_USN_PAGE_SIZE;
+                if (delta < min_delta) {
+                    delta = min_delta;
                 }
                 uint64_t new_lowest = 0;
                 if (!ntfs_add_u64(max_info.lowest_valid_usn, delta, &new_lowest) ||
                     new_lowest > usn) {
                     new_lowest = usn;
                 }
-                uint32_t bpc = vol->boot.bytes_per_cluster;
                 if (bpc > 0u) {
                     new_lowest = (new_lowest / bpc) * bpc;
                 }

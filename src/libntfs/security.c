@@ -452,12 +452,16 @@ ntfs_err_t ntfs_secure_insert(ntfs_volume_t *vol, const uint8_t *sd, size_t sd_l
     write_sd_hdr(rec, &new_hdr);
     memcpy(rec + NTFS_SDS_HDR_SIZE, sd, sd_len);
 
-    /* Write master copy and mirror copy (+256 KiB) */
+    /* Write master copy and mirror copy (+256 KiB); zero master if mirror write fails */
     size_t nw = 0;
     err = ntfs_attr_pwrite(&sds, rec, aligned_len, append_off, &nw);
     if (err == NTFS_OK) {
         err = ntfs_attr_pwrite(&sds, rec, aligned_len,
                                append_off + NTFS_SDS_CHUNK_SIZE, &nw);
+        if (err != NTFS_OK) {
+            memset(rec, 0, aligned_len);
+            (void)ntfs_attr_pwrite(&sds, rec, aligned_len, append_off, &nw);
+        }
     }
     free(rec);
     ntfs_attr_close(&sds);
@@ -665,6 +669,151 @@ static ntfs_err_t append_ea_entry(uint8_t **buf, size_t *len, size_t *cap,
     return NTFS_OK;
 }
 
+/* Register an unnamed base-FRS attribute in $ATTRIBUTE_LIST (if AL exists) in sorted type order. */
+static ntfs_err_t sec_al_register_unnamed(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                          uint8_t *frs, size_t frs_size,
+                                          uint32_t type, uint16_t instance,
+                                          ntfs_mft_ref_t base_ref) {
+    ntfs_attr_hdr_t al_hdr;
+    size_t al_off = 0;
+    if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0,
+                           &al_hdr, &al_off) != NTFS_OK) {
+        return NTFS_OK;
+    }
+
+    uint8_t new_ent[32];
+    memset(new_ent, 0, sizeof(new_ent));
+    ntfs_put_le32(new_ent + 0x00, type);
+    ntfs_put_le16(new_ent + 0x04, (uint16_t)sizeof(new_ent));
+    new_ent[0x06] = 0u;  /* unnamed */
+    new_ent[0x07] = 26u;
+    ntfs_put_sle64(new_ent + 0x08, 0);
+    ntfs_put_le64(new_ent + 0x10, base_ref);
+    ntfs_put_le16(new_ent + 0x18, instance);
+
+    bool al_nr = (al_hdr.non_resident != 0u);
+    uint8_t *al_buf = NULL;
+    size_t   al_len = 0;
+    if (!al_nr) {
+        size_t voff = al_off + al_hdr.value_offset;
+        if (!ntfs_range_ok(voff, al_hdr.value_length, frs_size)) {
+            return NTFS_ERR_CORRUPT;
+        }
+        al_len = al_hdr.value_length;
+        al_buf = (uint8_t *)malloc(al_len + sizeof(new_ent));
+        if (!al_buf) {
+            return NTFS_ERR_NOMEM;
+        }
+        memcpy(al_buf, frs + voff, al_len);
+    } else {
+        ntfs_attr_handle_t al_h;
+        ntfs_err_t err = ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h);
+        if (err != NTFS_OK) {
+            return err;
+        }
+        al_len = (size_t)al_h.data_size;
+        al_buf = (uint8_t *)malloc(al_len + sizeof(new_ent));
+        if (!al_buf) {
+            ntfs_attr_close(&al_h);
+            return NTFS_ERR_NOMEM;
+        }
+        size_t got = 0;
+        err = ntfs_attr_pread(&al_h, al_buf, al_len, 0, &got);
+        ntfs_attr_close(&al_h);
+        if (err != NTFS_OK) {
+            free(al_buf);
+            return err;
+        }
+        al_len = got;
+    }
+
+    uint8_t *out_al = (uint8_t *)malloc(al_len + sizeof(new_ent));
+    if (!out_al) {
+        free(al_buf);
+        return NTFS_ERR_NOMEM;
+    }
+    size_t out_len = 0, pos = 0;
+    bool inserted = false;
+    while (pos + 26u <= al_len) {
+        uint32_t etype = ntfs_le32(al_buf + pos + 0x00);
+        uint16_t elen  = ntfs_le16(al_buf + pos + 0x04);
+        uint8_t  enlen = al_buf[pos + 0x06];
+        if (elen < 26u || (elen & 7u) != 0u || pos + elen > al_len) {
+            break;
+        }
+        if (etype == type && enlen == 0u) {
+            pos += elen;
+            continue;
+        }
+        if (!inserted && etype > type) {
+            memcpy(out_al + out_len, new_ent, sizeof(new_ent));
+            out_len += sizeof(new_ent);
+            inserted = true;
+        }
+        memcpy(out_al + out_len, al_buf + pos, elen);
+        out_len += elen;
+        pos += elen;
+    }
+    if (!inserted) {
+        memcpy(out_al + out_len, new_ent, sizeof(new_ent));
+        out_len += sizeof(new_ent);
+    }
+    free(al_buf);
+
+    ntfs_err_t err = NTFS_OK;
+    if (!al_nr) {
+        (void)ntfs_frs_delete_attr_at(frs, frs_size, al_off);
+        err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST,
+                                            NULL, 0, 0u, out_al, out_len);
+    } else {
+        ntfs_attr_handle_t al_h;
+        err = ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h);
+        if (err == NTFS_OK) {
+            size_t nw = 0;
+            err = ntfs_attr_pwrite(&al_h, out_al, out_len, 0, &nw);
+            if (err == NTFS_OK && al_h.data_size > out_len) {
+                err = ntfs_attr_truncate(&al_h, out_len);
+            }
+            ntfs_attr_close(&al_h);
+            if (err == NTFS_OK) {
+                /* Re-read updated base FRS so non-res AL header stays coherent */
+                err = ntfs_mft_read_record(vol, mft_no, frs);
+            }
+        }
+    }
+    free(out_al);
+    return err;
+}
+
+static void sec_sync_parent_i30_ea_size(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                        const uint8_t *frs, size_t frs_size,
+                                        ntfs_mft_ref_t file_ref) {
+    ntfs_attr_iter_t it;
+    ntfs_attr_hdr_t ah;
+    size_t aoff = 0;
+    if (ntfs_attr_iter_init(frs, frs_size, &it) == NTFS_OK) {
+        while (ntfs_attr_iter_next(&it, &ah, &aoff) == NTFS_OK) {
+            if (ah.type != NTFS_AT_FILE_NAME || ah.non_resident != 0u) {
+                continue;
+            }
+            size_t voff = aoff + ah.value_offset;
+            if (!ntfs_range_ok(voff, ah.value_length, frs_size)) {
+                continue;
+            }
+            ntfs_file_name_t fn;
+            if (ntfs_file_name_parse(frs + voff, ah.value_length, &fn) != NTFS_OK) {
+                continue;
+            }
+            if ((fn.file_attributes & NTFS_FA_REPARSE_POINT) == 0u) {
+                ntfs_mft_no_t parent_no = NTFS_MFT_NO(fn.parent_dir);
+                if (parent_no != mft_no) {
+                    (void)ntfs_dir_update_fn(vol, parent_no, file_ref, &fn);
+                }
+            }
+        }
+    }
+}
+
 ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
                                const ntfs_wsl_meta_t *meta) {
     if (!vol || !meta) {
@@ -859,6 +1008,8 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
                                     al_h.data_size > nlen) {
                                     (void)ntfs_attr_truncate(&al_h, nlen);
                                 }
+                                /* Re-read base FRS immediately so non-res AL header/runlist stays coherent */
+                                (void)ntfs_mft_read_record(vol, mft_no, frs);
                             }
                         }
                     }
@@ -878,7 +1029,7 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         (void)ntfs_frs_delete_attr_at(frs, frs_size, aoff);
     }
 
-    /* Update $FILE_NAME.ea_or_reparse_tag = packed_sz when not a reparse point */
+    /* Update $FILE_NAME.ea_or_reparse_tag = packed_sz in FRS (defer parent $I30 sync until commit) */
     {
         ntfs_attr_iter_t it;
         if (ntfs_attr_iter_init(frs, frs_size, &it) == NTFS_OK) {
@@ -898,15 +1049,12 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
                     fn.ea_or_reparse_tag = (new_len > 0) ? (uint32_t)packed_sz : 0u;
                     size_t out_l = 0;
                     (void)ntfs_file_name_serialize(&fn, frs + voff, ah.value_length, &out_l);
-                    ntfs_mft_no_t parent_no = NTFS_MFT_NO(fn.parent_dir);
-                    if (parent_no != mft_no) {
-                        (void)ntfs_dir_update_fn(vol, parent_no, file_ref, &fn);
-                    }
                 }
             }
         }
     }
 
+    bool spilled = false;
     if (new_len > 0) {
         uint8_t ea_info[8];
         ntfs_put_le16(ea_info + 0x00, packed_sz);
@@ -918,17 +1066,44 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         if (err == NTFS_ERR_NOSPC) {
             err = ntfs_mft_spill_to_extension(vol, mft_no, frs);
             if (err == NTFS_OK) {
+                spilled = true;
                 err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_EA_INFORMATION,
                                                     NULL, 0, 0u, ea_info, sizeof(ea_info));
+            }
+        }
+        if (err == NTFS_OK) {
+            ntfs_attr_hdr_t eai_h;
+            size_t eai_off = 0;
+            if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_EA_INFORMATION, NULL, 0,
+                                   &eai_h, &eai_off) == NTFS_OK) {
+                err = sec_al_register_unnamed(vol, mft_no, frs, frs_size,
+                                              NTFS_AT_EA_INFORMATION, eai_h.instance, file_ref);
             }
         }
         if (err == NTFS_OK) {
             err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_EA,
                                                 NULL, 0, 0u, new_ea, new_len);
             if (err == NTFS_ERR_NOSPC) {
-                /* Insert empty resident $EA, write FRS, promote via pwrite; roll back orig_frs on error */
+                /* Insert empty resident $EA (spill if needed), register in AL, write FRS, promote via pwrite */
                 err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_EA,
                                                     NULL, 0, 0u, NULL, 0u);
+                if (err == NTFS_ERR_NOSPC) {
+                    err = ntfs_mft_spill_to_extension(vol, mft_no, frs);
+                    if (err == NTFS_OK) {
+                        spilled = true;
+                        err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_EA,
+                                                            NULL, 0, 0u, NULL, 0u);
+                    }
+                }
+                if (err == NTFS_OK) {
+                    ntfs_attr_hdr_t ea_h;
+                    size_t ea_off = 0;
+                    if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_EA, NULL, 0,
+                                           &ea_h, &ea_off) == NTFS_OK) {
+                        err = sec_al_register_unnamed(vol, mft_no, frs, frs_size,
+                                                      NTFS_AT_EA, ea_h.instance, file_ref);
+                    }
+                }
                 if (err == NTFS_OK) {
                     err = ntfs_mft_write_record(vol, mft_no, frs);
                 }
@@ -944,8 +1119,9 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
                         if (has_old_nr_ea && vol->alloc) {
                             (void)ntfs_free_clusters(vol->alloc, &old_ea_rl);
                         }
-                    } else {
-                        /* Restore original base FRS so old EAs and clusters remain intact */
+                        sec_sync_parent_i30_ea_size(vol, mft_no, frs, frs_size, file_ref);
+                    } else if (!spilled) {
+                        /* Only restore pre-spill orig_frs if no extension FRS was committed */
                         (void)ntfs_mft_write_record(vol, mft_no, orig_frs);
                     }
                 }
@@ -955,13 +1131,25 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
                 free(new_ea);
                 return err;
             }
+            if (err == NTFS_OK) {
+                ntfs_attr_hdr_t ea_h;
+                size_t ea_off = 0;
+                if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_EA, NULL, 0,
+                                       &ea_h, &ea_off) == NTFS_OK) {
+                    err = sec_al_register_unnamed(vol, mft_no, frs, frs_size,
+                                                  NTFS_AT_EA, ea_h.instance, file_ref);
+                }
+            }
         }
     }
 
     if (err == NTFS_OK) {
         err = ntfs_mft_write_record(vol, mft_no, frs);
-        if (err == NTFS_OK && has_old_nr_ea && vol->alloc) {
-            (void)ntfs_free_clusters(vol->alloc, &old_ea_rl);
+        if (err == NTFS_OK) {
+            if (has_old_nr_ea && vol->alloc) {
+                (void)ntfs_free_clusters(vol->alloc, &old_ea_rl);
+            }
+            sec_sync_parent_i30_ea_size(vol, mft_no, frs, frs_size, file_ref);
         }
     }
 

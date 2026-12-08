@@ -686,7 +686,10 @@ static void dpt_remove_lcn_range(aries_ctx_t *ctx, ntfs_lcn_t start, int64_t cou
     if (count <= 0) {
         return;
     }
-    ntfs_lcn_t end = start + count;
+    ntfs_lcn_t end = 0;
+    if (!ntfs_add_s64(start, count, &end)) {
+        end = INT64_MAX;
+    }
     for (size_t i = 0; i < ctx->dpt_count; ) {
         bool hit = false;
         for (uint16_t k = 0; k < ctx->dpt[i].lcn_count; ++k) {
@@ -774,8 +777,8 @@ static void reconcile_tail_copy_pages(ntfs_journal_t *j) {
             (target_off & (j->log_page_size - 1u)) != 0 || tc_lsn <= 0) {
             continue;
         }
-        uint64_t lsn_pg = lsn_to_off(j, tc_lsn) & ~((uint64_t)j->log_page_size - 1u);
-        if (lsn_pg != target_off) {
+        uint64_t lsn_off = lsn_to_off(j, tc_lsn);
+        if (lsn_off < ring_start || lsn_off >= j->file_size) {
             continue;
         }
 
@@ -883,7 +886,11 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
     }
 
     uint32_t magic = (blk_bytes >= 4u) ? ntfs_le32(buf) : 0u;
-    bool is_usa_page = (magic == NTFS_MFT_MAGIC_FILE || magic == NTFS_INDX_MAGIC);
+    bool op_allows_usa = (op != NTFS_LOG_UPDATE_NONRESIDENT_VALUE) &&
+                         !((op == NTFS_LOG_SET_BITS_BITMAP || op == NTFS_LOG_CLEAR_BITS_BITMAP) &&
+                           record_off == 0u);
+    bool is_usa_page = op_allows_usa &&
+                       (magic == NTFS_MFT_MAGIC_FILE || magic == NTFS_INDX_MAGIC);
     if (is_usa_page) {
         size_t min_hdr = (magic == NTFS_MFT_MAGIC_FILE) ? NTFS_MFT_HDR_MIN_SIZE : 0x28u;
         ntfs_err_t uerr = ntfs_usa_unfixup(buf, blk_bytes, min_hdr, NULL);
@@ -1110,6 +1117,16 @@ static void parse_tt_dump(aries_ctx_t *ctx, const uint8_t *buf, size_t len) {
     }
 }
 
+static ntfs_err_t ensure_write_ready_locked(ntfs_journal_t *j);
+static ntfs_err_t flush_tail_page_locked(ntfs_journal_t *j, bool advance_page);
+static ntfs_err_t write_rstr_page_locked(ntfs_journal_t *j, uint32_t page_idx,
+                                         bool mark_clean);
+static ntfs_err_t append_record_locked(ntfs_journal_t *j, uint32_t record_type,
+                                       uint32_t txn_id, ntfs_lsn_t prev_lsn,
+                                       ntfs_lsn_t undo_next_lsn,
+                                       const uint8_t *payload, uint32_t payload_len,
+                                       ntfs_lsn_t *out_lsn);
+
 ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
                                 uint64_t *out_undone) {
     if (j == NULL) {
@@ -1182,6 +1199,7 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
     /* Pass 1: Analysis Pass */
     ntfs_lsn_t scan_lsn = (start_of_ckpt > 0) ? start_of_ckpt : j->client_restart_lsn;
     ntfs_lsn_t last_valid_lsn = 0;
+    ntfs_lsn_t last_next_lsn  = 0;
     size_t max_steps = (size_t)(j->file_size / 48u);
 
     for (size_t step = 0; step < max_steps && scan_lsn > 0; ++step) {
@@ -1194,6 +1212,7 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
             break;
         }
         last_valid_lsn = rec.this_lsn;
+        last_next_lsn  = rec.next_lsn;
 
         if (rec.record_type == NTFS_LFS_CLIENT_RECORD && rec.data_len >= NTFS_LOG_REC_HDR_FIXED_LEN) {
             uint16_t redo_op   = ntfs_le16(rec.payload + 0x00);
@@ -1397,12 +1416,53 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
     if (last_valid_lsn > j->current_lsn) {
         j->current_lsn = last_valid_lsn;
     }
-    if (j->current_lsn > 0) {
-        j->cur_seq       = lsn_to_seq(j, j->current_lsn);
-        uint64_t off     = lsn_to_off(j, j->current_lsn);
+    ntfs_lsn_t pos_lsn = (last_next_lsn > j->current_lsn) ? last_next_lsn : j->current_lsn;
+    if (pos_lsn > 0) {
+        j->cur_seq       = lsn_to_seq(j, pos_lsn);
+        uint64_t off     = lsn_to_off(j, pos_lsn);
         uint64_t pgoff   = off & ~((uint64_t)j->log_page_size - 1u);
         j->tail_page_off = next_ring_page_off(j, pgoff, &j->cur_seq);
         j->next_rec_off  = j->log_page_data_offset;
+    }
+
+    /* Commit a fresh post-recovery restart checkpoint on RW volumes so pre-recovery
+     * transactions can NEVER be replayed/undone over post-recovery writes on a 2nd crash! */
+    if (!j->vol->opts.read_only) {
+        ntfs_err_t cerr = ensure_write_ready_locked(j);
+        if (cerr == NTFS_OK) {
+            if (j->next_rec_off + NTFS_LFS_REC_HDR_LEN > j->log_page_size) {
+                cerr = flush_tail_page_locked(j, true);
+            }
+        }
+        if (cerr == NTFS_OK) {
+            ntfs_lsn_t new_rlsn = make_lsn(j, j->cur_seq, j->tail_page_off + j->next_rec_off);
+            uint8_t nra[0x40];
+            memset(nra, 0, sizeof(nra));
+            ntfs_put_sle64(nra + 0x08, new_rlsn);
+            ntfs_lsn_t written_lsn = 0;
+            cerr = append_record_locked(j, NTFS_LFS_CLIENT_RESTART, 0, 0, 0,
+                                        nra, (uint32_t)sizeof(nra), &written_lsn);
+            if (cerr == NTFS_OK) {
+                cerr = flush_tail_page_locked(j, true);
+            }
+            if (cerr == NTFS_OK) {
+                cerr = ntfs_io_sync(j->vol->io);
+            }
+            if (cerr == NTFS_OK) {
+                j->client_restart_lsn = written_lsn;
+                j->oldest_lsn         = written_lsn;
+                j->current_lsn        = written_lsn;
+                cerr = write_rstr_page_locked(j, j->rstr_ping_pong, true);
+                j->rstr_ping_pong ^= 1u;
+            }
+            if (cerr == NTFS_OK) {
+                cerr = ntfs_io_sync(j->vol->io);
+            }
+        }
+        if (cerr != NTFS_OK) {
+            pthread_mutex_unlock(&j->lock);
+            return cerr;
+        }
     }
 
     if (out_redone != NULL) {
@@ -1604,7 +1664,10 @@ static ntfs_err_t append_record_locked(ntfs_journal_t *j, uint32_t record_type,
     uint32_t written = 0;
     while (written < payload_len) {
         if (j->next_rec_off >= j->log_page_size) {
-            /* Continuation page: clear LOG_PAGE_LOG_RECORD_END on intermediate page */
+            /* Continuation page: stamp lsn at +0x20 if empty so Tail Copy recognizes it */
+            if (ntfs_sle64(j->tail_page + 0x20) == 0) {
+                ntfs_put_sle64(j->tail_page + 0x20, lsn);
+            }
             j->current_lsn = lsn;
             err = flush_tail_page_locked(j, true);
             if (err != NTFS_OK) {
@@ -1996,13 +2059,20 @@ ntfs_err_t ntfs_journal_checkpoint(ntfs_journal_t *j) {
             }
         }
     }
+    ntfs_err_t err = ensure_write_ready_locked(j);
+    if (err == NTFS_OK && j->next_rec_off + NTFS_LFS_REC_HDR_LEN > j->log_page_size) {
+        err = flush_tail_page_locked(j, true);
+    }
+    ntfs_lsn_t next_rlsn = make_lsn(j, j->cur_seq, j->tail_page_off + j->next_rec_off);
     uint8_t nra[0x40];
     memset(nra, 0, sizeof(nra));
-    ntfs_put_sle64(nra + 0x08, (min_active > 0) ? min_active : j->current_lsn);
+    ntfs_put_sle64(nra + 0x08, (min_active > 0) ? min_active : next_rlsn);
 
     ntfs_lsn_t restart_lsn = 0;
-    ntfs_err_t err = append_record_locked(j, NTFS_LFS_CLIENT_RESTART, 0, 0, 0,
-                                          nra, (uint32_t)sizeof(nra), &restart_lsn);
+    if (err == NTFS_OK) {
+        err = append_record_locked(j, NTFS_LFS_CLIENT_RESTART, 0, 0, 0,
+                                   nra, (uint32_t)sizeof(nra), &restart_lsn);
+    }
     if (err == NTFS_OK) {
         err = flush_tail_page_locked(j, true);
     }
@@ -2031,17 +2101,21 @@ ntfs_err_t ntfs_journal_clean_unmount(ntfs_journal_t *j) {
     }
 
     pthread_mutex_lock(&j->lock);
-    /* Write empty NTFS_RESTART_AREA (all 4 table LSNs = 0) */
+    /* Write empty NTFS_RESTART_AREA with start_of_checkpoint == its own LSN */
+    ntfs_err_t err = ensure_write_ready_locked(j);
+    if (err == NTFS_OK && j->next_rec_off + NTFS_LFS_REC_HDR_LEN > j->log_page_size) {
+        err = flush_tail_page_locked(j, true);
+    }
     uint8_t nra[0x40];
     memset(nra, 0, sizeof(nra));
-    ntfs_lsn_t start_ckpt = (j->current_lsn > 0)
-        ? j->current_lsn
-        : make_lsn(j, j->cur_seq, j->tail_page_off + j->next_rec_off);
+    ntfs_lsn_t start_ckpt = make_lsn(j, j->cur_seq, j->tail_page_off + j->next_rec_off);
     ntfs_put_sle64(nra + 0x08, start_ckpt);
 
     ntfs_lsn_t clean_lsn = 0;
-    ntfs_err_t err = append_record_locked(j, NTFS_LFS_CLIENT_RESTART, 0, 0, 0,
-                                          nra, (uint32_t)sizeof(nra), &clean_lsn);
+    if (err == NTFS_OK) {
+        err = append_record_locked(j, NTFS_LFS_CLIENT_RESTART, 0, 0, 0,
+                                   nra, (uint32_t)sizeof(nra), &clean_lsn);
+    }
     if (err == NTFS_OK) {
         err = flush_tail_page_locked(j, true);
     }

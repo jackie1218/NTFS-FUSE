@@ -1220,8 +1220,17 @@ static ntfs_err_t idx_strip_alloc_bitmap_across_al(idx_ctx_t *ctx) {
     return err;
 }
 
-/* Insert a fresh non-resident $INDEX_ALLOCATION attribute into FRS (with 1 initial INDX block). */
-static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
+/*
+ * Atomically promote a SMALL index to LARGE:
+ *   1. Allocate clusters & write USA-fixed-up VCN 0 block directly to disk FIRST.
+ *   2. Pre-spill on unmodified base FRS (accounting for $INDEX_ROOT shrink & AL reserve).
+ *   3. Commit $INDEX_ROOT (LARGE -> VCN 0), $INDEX_ALLOCATION, $BITMAP, and AL atomically.
+ * Never overwrites on-disk $INDEX_ROOT before VCN 0 is populated on disk.
+ */
+static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx,
+                                              const uint8_t *new_root_buf,
+                                              size_t new_root_len,
+                                              const uint8_t *vcn0_blk) {
     if (!ctx->vol->alloc) {
         return NTFS_ERR_ROFS;
     }
@@ -1237,6 +1246,38 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
     if (err != NTFS_OK) {
         ntfs_runlist_free(&rl);
         return err;
+    }
+
+    /* Step 1: Write USA-fixed-up VCN 0 block directly to rl's clusters BEFORE touching FRS */
+    {
+        uint8_t *wbuf = (uint8_t *)calloc(1u, (size_t)alloc_bytes);
+        if (!wbuf) {
+            (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+            ntfs_runlist_free(&rl);
+            return NTFS_ERR_NOMEM;
+        }
+        memcpy(wbuf, vcn0_blk, ctx->block_size);
+        err = ntfs_usa_fixup(wbuf, ctx->block_size, NTFS_INDX_HDR_MIN_SIZE);
+        uint64_t off_in_buf = 0;
+        for (size_t r = 0; err == NTFS_OK && r < rl.count && off_in_buf < alloc_bytes; ++r) {
+            uint64_t run_bytes = rl.runs[r].len * (uint64_t)bpc;
+            if (run_bytes > alloc_bytes - off_in_buf) {
+                run_bytes = alloc_bytes - off_in_buf;
+            }
+            if (rl.runs[r].lcn < 0) {
+                err = NTFS_ERR_CORRUPT;
+                break;
+            }
+            uint64_t disk_off = (uint64_t)rl.runs[r].lcn * (uint64_t)bpc;
+            err = ntfs_io_pwrite(ctx->vol->io, wbuf + off_in_buf, (size_t)run_bytes, disk_off);
+            off_in_buf += run_bytes;
+        }
+        free(wbuf);
+        if (err != NTFS_OK || off_in_buf < alloc_bytes) {
+            (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+            ntfs_runlist_free(&rl);
+            return (err != NTFS_OK) ? err : NTFS_ERR_IO;
+        }
     }
 
     size_t mp_len = 0;
@@ -1261,11 +1302,14 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
         return err;
     }
 
-    /* Build non-resident $INDEX_ALLOCATION attribute record */
-    size_t name_bytes = (size_t)ctx->idx_name_len * 2u;
-    size_t name_off   = 0x40u;
-    size_t mp_off     = NTFS_ALIGN8(name_off + name_bytes);
-    size_t attr_len   = NTFS_ALIGN8(mp_off + mp_len);
+    /* Build non-resident $INDEX_ALLOCATION attribute record template */
+    size_t name_bytes      = (size_t)ctx->idx_name_len * 2u;
+    size_t name_off        = 0x40u;
+    size_t mp_off          = NTFS_ALIGN8(name_off + name_bytes);
+    size_t attr_len        = NTFS_ALIGN8(mp_off + mp_len);
+    size_t bm_attr_len     = NTFS_ALIGN8(NTFS_ALIGN8(24u + name_bytes) + 8u);
+    size_t al_reserve      = 2u * NTFS_ALIGN8(26u + name_bytes);
+    size_t new_ir_attr_len = NTFS_ALIGN8(NTFS_ALIGN8(24u + name_bytes) + new_root_len);
 
     uint8_t *ia_rec = (uint8_t *)calloc(1u, attr_len);
     if (!ia_rec) {
@@ -1275,8 +1319,11 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
         return NTFS_ERR_NOMEM;
     }
 
-    ntfs_mft_hdr_t mhdr;
-    err = ntfs_mft_parse_hdr(ctx->frs, ctx->frs_size, &mhdr);
+    /* Step 2: Read fresh base FRS & locate $INDEX_ROOT; pre-spill on unmodified FRS */
+    err = ntfs_mft_read_record(ctx->vol, ctx->mft_no, ctx->frs);
+    if (err == NTFS_OK) {
+        err = idx_locate_index_root(ctx);
+    }
     if (err != NTFS_OK) {
         free(ia_rec);
         free(mp_buf);
@@ -1285,19 +1332,91 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
         return err;
     }
 
-    /* Check space for $INDEX_ALLOCATION + 8-byte $BITMAP + AL entries; spill multiple times if needed */
-    size_t bm_attr_len = NTFS_ALIGN8(NTFS_ALIGN8(24u + name_bytes) + 8u);
-    size_t al_reserve  = 2u * NTFS_ALIGN8(26u + name_bytes);
-    for (int sp = 0; sp < 8; ++sp) {
-        if ((size_t)mhdr.bytes_in_use + attr_len + bm_attr_len + al_reserve <= (size_t)mhdr.bytes_allocated) {
-            break;
-        }
-        err = ntfs_mft_spill_to_extension(ctx->vol, ctx->mft_no, ctx->frs);
-        if (err != NTFS_OK) {
-            break;
-        }
+    ntfs_mft_hdr_t mhdr;
+    bool has_al   = false;
+    bool al_is_nr = false;
+    bool fits_all = false;
+    for (int sp = 0; sp < 9; ++sp) {
         err = ntfs_mft_parse_hdr(ctx->frs, ctx->frs_size, &mhdr);
         if (err != NTFS_OK) {
+            break;
+        }
+        ntfs_attr_hdr_t al_chk;
+        size_t al_chk_off = 0;
+        has_al   = (ntfs_frs_find_attr(ctx->frs, ctx->frs_size, NTFS_AT_ATTRIBUTE_LIST,
+                                       NULL, 0, &al_chk, &al_chk_off) == NTFS_OK);
+        al_is_nr = (has_al && al_chk.non_resident != 0u);
+
+        size_t raw_free    = (mhdr.bytes_allocated > mhdr.bytes_in_use)
+                                 ? (size_t)(mhdr.bytes_allocated - mhdr.bytes_in_use)
+                                 : 0u;
+        size_t ir_in_base  = (ctx->root_mft_no == ctx->mft_no) ? (size_t)ctx->root_attr_hdr.length : 0u;
+        size_t ir_new_need = (ctx->root_mft_no == ctx->mft_no) ? new_ir_attr_len : 0u;
+        size_t al_need     = (has_al && !al_is_nr) ? al_reserve : 0u;
+        bool   nr_al_tight = (al_is_nr && raw_free < 24u);
+
+        if (raw_free + ir_in_base >= ir_new_need + attr_len + bm_attr_len + al_need &&
+            !nr_al_tight) {
+            fits_all = true;
+            break;
+        }
+        if (sp == 8) {
+            break;
+        }
+        ntfs_err_t serr = ntfs_mft_spill_to_extension(ctx->vol, ctx->mft_no, ctx->frs);
+        if (serr != NTFS_OK) {
+            break;
+        }
+        err = idx_locate_index_root(ctx);
+        if (err != NTFS_OK) {
+            break;
+        }
+    }
+
+    if (err != NTFS_OK || !fits_all) {
+        free(ia_rec);
+        free(mp_buf);
+        (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+        ntfs_runlist_free(&rl);
+        return (err != NTFS_OK) ? err : NTFS_ERR_NOSPC;
+    }
+
+    /* Snapshot post-spill orig_frs (and orig_al if non-resident AL) for rollback */
+    uint8_t *orig_frs = (uint8_t *)malloc(ctx->frs_size);
+    if (!orig_frs) {
+        free(ia_rec);
+        free(mp_buf);
+        (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+        ntfs_runlist_free(&rl);
+        return NTFS_ERR_NOMEM;
+    }
+    memcpy(orig_frs, ctx->frs, ctx->frs_size);
+
+    uint8_t *orig_al     = NULL;
+    size_t   orig_al_len = 0;
+    if (al_is_nr) {
+        ntfs_attr_handle_t al_h;
+        err = ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h);
+        if (err == NTFS_OK) {
+            if (al_h.data_size > 262144u) {
+                err = NTFS_ERR_CORRUPT;
+            } else if (al_h.data_size > 0u) {
+                orig_al = (uint8_t *)malloc((size_t)al_h.data_size);
+                if (!orig_al) {
+                    err = NTFS_ERR_NOMEM;
+                } else {
+                    size_t got = 0;
+                    err = ntfs_attr_pread(&al_h, orig_al, (size_t)al_h.data_size, 0, &got);
+                    if (err == NTFS_OK) {
+                        orig_al_len = got;
+                    }
+                }
+            }
+            ntfs_attr_close(&al_h);
+        }
+        if (err != NTFS_OK) {
+            free(orig_al);
+            free(orig_frs);
             free(ia_rec);
             free(mp_buf);
             (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
@@ -1306,12 +1425,36 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
         }
     }
 
-    if ((size_t)mhdr.bytes_in_use + attr_len + bm_attr_len > (size_t)mhdr.bytes_allocated) {
-        free(ia_rec);
-        free(mp_buf);
-        (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
-        ntfs_runlist_free(&rl);
-        return NTFS_ERR_NOSPC;
+    /* Step 3: If $INDEX_ROOT is in base FRS, replace it with LARGE root in memory (preserving instance) */
+    bool root_in_base = (ctx->root_mft_no == ctx->mft_no);
+    if (root_in_base) {
+        uint16_t orig_ir_inst = ctx->root_attr_hdr.instance;
+        err = ntfs_frs_delete_attr_at(ctx->frs, ctx->frs_size, ctx->root_attr_off);
+        if (err == NTFS_OK) {
+            err = ntfs_frs_insert_resident_attr(ctx->frs, ctx->frs_size,
+                                                NTFS_AT_INDEX_ROOT,
+                                                ctx->idx_name, ctx->idx_name_len,
+                                                0u, new_root_buf, new_root_len);
+        }
+        if (err == NTFS_OK) {
+            ntfs_attr_hdr_t nir_h;
+            size_t nir_off = 0;
+            if (ntfs_frs_find_attr(ctx->frs, ctx->frs_size, NTFS_AT_INDEX_ROOT,
+                                   ctx->idx_name, ctx->idx_name_len, &nir_h, &nir_off) == NTFS_OK) {
+                ntfs_put_le16(ctx->frs + nir_off + 0x0E, orig_ir_inst);
+            }
+            err = ntfs_mft_parse_hdr(ctx->frs, ctx->frs_size, &mhdr);
+        }
+        if (err != NTFS_OK) {
+            memcpy(ctx->frs, orig_frs, ctx->frs_size);
+            free(orig_al);
+            free(orig_frs);
+            free(ia_rec);
+            free(mp_buf);
+            (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+            ntfs_runlist_free(&rl);
+            return err;
+        }
     }
 
     uint16_t inst = mhdr.next_attr_instance++;
@@ -1339,6 +1482,9 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
     ntfs_attr_iter_t it;
     err = ntfs_attr_iter_init(ctx->frs, ctx->frs_size, &it);
     if (err != NTFS_OK) {
+        memcpy(ctx->frs, orig_frs, ctx->frs_size);
+        free(orig_al);
+        free(orig_frs);
         free(ia_rec);
         (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
         ntfs_runlist_free(&rl);
@@ -1363,6 +1509,9 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
     mhdr.bytes_in_use += (uint32_t)attr_len;
     err = ntfs_mft_write_hdr(ctx->frs, ctx->frs_size, &mhdr);
     if (err != NTFS_OK) {
+        memcpy(ctx->frs, orig_frs, ctx->frs_size);
+        free(orig_al);
+        free(orig_frs);
         (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
         ntfs_runlist_free(&rl);
         return err;
@@ -1377,19 +1526,13 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
                                         ctx->idx_name, ctx->idx_name_len,
                                         0u, bm_init, sizeof(bm_init));
     if (err != NTFS_OK) {
+        memcpy(ctx->frs, orig_frs, ctx->frs_size);
+        free(orig_al);
+        free(orig_frs);
         (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
         ntfs_runlist_free(&rl);
         return err;
     }
-
-    /* If directory has $ATTRIBUTE_LIST (e.g. after spill), register $INDEX_ALLOCATION & $BITMAP.
-     * When $ATTRIBUTE_LIST is non-resident, commit base FRS first so ntfs_attr_pwrite on the
-     * non-resident $ATTRIBUTE_LIST is not overwritten by a stale in-memory ctx->frs write. */
-    ntfs_attr_hdr_t al_chk;
-    size_t al_chk_off = 0;
-    bool al_is_nr = (ntfs_frs_find_attr(ctx->frs, ctx->frs_size, NTFS_AT_ATTRIBUTE_LIST,
-                                        NULL, 0, &al_chk, &al_chk_off) == NTFS_OK &&
-                     al_chk.non_resident != 0u);
 
     ntfs_mft_ref_t base_ref = NTFS_MAKE_MFT_REF(ctx->mft_no, mhdr.sequence_number);
     uint16_t bm_inst = 0;
@@ -1404,6 +1547,7 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
         }
     }
 
+    /* Commit base FRS + $ATTRIBUTE_LIST */
     if (al_is_nr) {
         bool base_written = false;
         err = ntfs_mft_write_record(ctx->vol, ctx->mft_no, ctx->frs);
@@ -1418,9 +1562,47 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
             err = ntfs_mft_read_record(ctx->vol, ctx->mft_no, ctx->frs);
         }
         if (err != NTFS_OK) {
-            if (!base_written || idx_strip_alloc_bitmap_across_al(ctx) == NTFS_OK) {
+            bool can_free_rl = !base_written;
+            if (base_written) {
+                /* Roll back non-res AL & restore orig_frs (restoring original SMALL $INDEX_ROOT too) */
+                ntfs_err_t al_rb_err = NTFS_ERR_INVAL;
+                if (orig_al) {
+                    ntfs_attr_handle_t al_rb;
+                    al_rb_err = ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_ATTRIBUTE_LIST,
+                                               NULL, 0, &al_rb);
+                    if (al_rb_err == NTFS_OK) {
+                        size_t nw = 0;
+                        if (orig_al_len > 0) {
+                            al_rb_err = ntfs_attr_pwrite(&al_rb, orig_al, orig_al_len, 0, &nw);
+                        }
+                        if (al_rb_err == NTFS_OK && al_rb.data_size > orig_al_len) {
+                            al_rb_err = ntfs_attr_truncate(&al_rb, orig_al_len);
+                        }
+                        ntfs_attr_close(&al_rb);
+                    }
+                }
+                bool can_write_orig = (al_rb_err == NTFS_OK);
+                if (can_write_orig) {
+                    uint8_t *live_frs = (uint8_t *)malloc(ctx->frs_size);
+                    if (!live_frs || ntfs_mft_read_record(ctx->vol, ctx->mft_no, live_frs) != NTFS_OK ||
+                        !idx_splice_live_al(orig_frs, live_frs, ctx->frs_size)) {
+                        can_write_orig = false;
+                    }
+                    free(live_frs);
+                }
+                if (can_write_orig &&
+                    ntfs_mft_write_record(ctx->vol, ctx->mft_no, orig_frs) == NTFS_OK) {
+                    memcpy(ctx->frs, orig_frs, ctx->frs_size);
+                    can_free_rl = true;
+                }
+            } else {
+                memcpy(ctx->frs, orig_frs, ctx->frs_size);
+            }
+            if (can_free_rl) {
                 (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
             }
+            free(orig_al);
+            free(orig_frs);
             ntfs_runlist_free(&rl);
             return err;
         }
@@ -1430,48 +1612,69 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
             err = idx_al_register_attr(ctx, ctx->frs, NTFS_AT_BITMAP, bm_inst, base_ref);
         }
         if (err != NTFS_OK) {
+            memcpy(ctx->frs, orig_frs, ctx->frs_size);
+            free(orig_al);
+            free(orig_frs);
             (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
             ntfs_runlist_free(&rl);
             return err;
         }
         err = ntfs_mft_write_record(ctx->vol, ctx->mft_no, ctx->frs);
         if (err != NTFS_OK) {
+            memcpy(ctx->frs, orig_frs, ctx->frs_size);
+            free(orig_al);
+            free(orig_frs);
             (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
             ntfs_runlist_free(&rl);
             return err;
         }
     }
 
-    /* Refresh cached root location (base or extension) after potential spill */
-    (void)idx_locate_index_root(ctx);
-
-    /* Open the newly created attributes (keep rl alive until both opens succeed) */
-    err = ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_INDEX_ALLOCATION,
-                         ctx->idx_name, ctx->idx_name_len, &ctx->alloc_attr);
-    if (err != NTFS_OK) {
-        if (idx_strip_alloc_bitmap_across_al(ctx) == NTFS_OK) {
-            (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+    /* If $INDEX_ROOT lives in an extension FRS, update it LAST (after IA+BM+VCN0 are live) */
+    if (!root_in_base) {
+        err = idx_write_root_value(ctx, new_root_buf, new_root_len);
+        if (err != NTFS_OK) {
+            if (idx_strip_alloc_bitmap_across_al(ctx) == NTFS_OK) {
+                (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+            }
+            free(orig_al);
+            free(orig_frs);
+            ntfs_runlist_free(&rl);
+            return err;
         }
-        ntfs_runlist_free(&rl);
-        return err;
     }
-    ctx->has_alloc = true;
 
-    err = ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_BITMAP,
-                         ctx->idx_name, ctx->idx_name_len, &ctx->bitmap_attr);
-    if (err != NTFS_OK) {
-        ntfs_attr_close(&ctx->alloc_attr);
-        ctx->has_alloc = false;
-        if (idx_strip_alloc_bitmap_across_al(ctx) == NTFS_OK) {
-            (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
-        }
-        ntfs_runlist_free(&rl);
-        return err;
+    if (ctx->is_i30 && ctx->vol->indx_cache != NULL) {
+        ntfs_indx_cache_invalidate_dir(ctx->vol->indx_cache, ctx->mft_no);
     }
-    ctx->has_bitmap = true;
+
+    /* Refresh cached root metadata & open newly created attributes */
+    err = idx_locate_index_root(ctx);
+    if (err == NTFS_OK) {
+        size_t val_off = ctx->root_attr_off + ctx->root_attr_hdr.value_offset;
+        err = ntfs_index_root_parse(ctx->root_frs + val_off, ctx->root_attr_hdr.value_length,
+                                    &ctx->root);
+    }
+    if (err == NTFS_OK) {
+        err = ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_INDEX_ALLOCATION,
+                             ctx->idx_name, ctx->idx_name_len, &ctx->alloc_attr);
+        if (err == NTFS_OK) {
+            ctx->has_alloc = true;
+            err = ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_BITMAP,
+                                 ctx->idx_name, ctx->idx_name_len, &ctx->bitmap_attr);
+            if (err == NTFS_OK) {
+                ctx->has_bitmap = true;
+            } else {
+                ntfs_attr_close(&ctx->alloc_attr);
+                ctx->has_alloc = false;
+            }
+        }
+    }
+
+    free(orig_al);
+    free(orig_frs);
     ntfs_runlist_free(&rl);
-
-    return NTFS_OK;
+    return err;
 }
 
 /* Allocate a new INDX block from $BITMAP (extending $INDEX_ALLOCATION if needed). */
@@ -2040,16 +2243,7 @@ static ntfs_err_t idx_insert_at_level(idx_ctx_t *ctx,
             bhdr.header.index_length = bhdr.header.entries_offset + (uint32_t)combined_len;
             write_index_hdr(blk + 0x18u, &bhdr.header);
 
-            /* Save original $INDEX_ROOT value for rollback if alloc/write fails */
-            size_t orig_root_len = 0x10u + node->hdr.index_length;
-            uint8_t *orig_root   = (uint8_t *)malloc(orig_root_len);
-            if (!orig_root) {
-                free(blk);
-                return NTFS_ERR_NOMEM;
-            }
-            memcpy(orig_root, node->buf, orig_root_len);
-
-            /* Write shrunk LARGE $INDEX_ROOT pointing to VCN 0 so FRS has room for $INDEX_ALLOCATION+$BITMAP */
+            /* Build shrunk LARGE $INDEX_ROOT pointing to VCN 0 and promote atomically */
             uint8_t new_root_buf[56];
             memset(new_root_buf, 0, sizeof(new_root_buf));
             memcpy(new_root_buf, node->buf, 16u); /* attr_type, collation, blk_size, cpib */
@@ -2064,58 +2258,9 @@ static ntfs_err_t idx_insert_at_level(idx_ctx_t *ctx,
             ntfs_put_le16(new_root_buf + 32u + 0x0C, NTFS_IE_END | NTFS_IE_NODE);
             ntfs_put_sle64(new_root_buf + 32u + 0x10, 0);
 
-            ntfs_err_t err = idx_write_root_value(ctx, new_root_buf, sizeof(new_root_buf));
-            if (err == NTFS_ERR_NOSPC && ctx->root_mft_no == ctx->mft_no) {
-                /* Base FRS was stuffed with ADS/EAs so even 56B LARGE root needed +8B: spill and retry */
-                for (int sp = 0; sp < 4 && err == NTFS_ERR_NOSPC; ++sp) {
-                    if (ntfs_mft_spill_to_extension(ctx->vol, ctx->mft_no, ctx->frs) != NTFS_OK) {
-                        break;
-                    }
-                    err = idx_write_root_value(ctx, new_root_buf, sizeof(new_root_buf));
-                }
-            }
-            if (err != NTFS_OK) {
-                free(orig_root);
-                free(blk);
-                return err;
-            }
-
-            err = idx_create_alloc_and_bitmap(ctx);
-            if (err != NTFS_OK) {
-                /* Roll back original $INDEX_ROOT so directory entries are not lost */
-                (void)idx_write_root_value(ctx, orig_root, orig_root_len);
-                free(orig_root);
-                free(blk);
-                return err;
-            }
-
-            err = idx_write_block(ctx, 0, blk);
+            ntfs_err_t err = idx_create_alloc_and_bitmap(ctx, new_root_buf,
+                                                         sizeof(new_root_buf), blk);
             free(blk);
-            if (err != NTFS_OK) {
-                /* Complete rollback: free newly allocated $INDEX_ALLOCATION/$BITMAP and restore orig_root */
-                ntfs_runlist_t rb_ia;
-                ntfs_runlist_init(&rb_ia);
-                bool free_rb_ia = false;
-                if (ctx->has_alloc) {
-                    if (ctx->alloc_attr.non_resident &&
-                        ntfs_runlist_merge(&rb_ia, &ctx->alloc_attr.runlist) == NTFS_OK) {
-                        free_rb_ia = true;
-                    }
-                    ntfs_attr_close(&ctx->alloc_attr);
-                    ctx->has_alloc = false;
-                }
-                if (ctx->has_bitmap) {
-                    ntfs_attr_close(&ctx->bitmap_attr);
-                    ctx->has_bitmap = false;
-                }
-                ntfs_err_t serr = idx_strip_alloc_bitmap_across_al(ctx);
-                (void)idx_write_root_value(ctx, orig_root, orig_root_len);
-                if (serr == NTFS_OK && free_rb_ia && ctx->vol->alloc) {
-                    (void)ntfs_free_clusters(ctx->vol->alloc, &rb_ia);
-                }
-                ntfs_runlist_free(&rb_ia);
-            }
-            free(orig_root);
             return err;
         }
 

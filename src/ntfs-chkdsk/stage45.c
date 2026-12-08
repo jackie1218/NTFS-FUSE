@@ -64,10 +64,7 @@ static void sync_live_exts_to_mft_bitmap(chkdsk_ctx_t *ctx, ntfs_mft_no_t base_n
                 break;
             }
             ntfs_mft_no_t eno = NTFS_MFT_NO(ntfs_le64(al_buf + pos + 16u));
-            if (eno != base_no) {
-                if (eno >= ctx->total_mft_records) {
-                    grow_mft_tracking_if_needed(ctx, eno + 1ULL);
-                }
+            if (eno != base_no && eno < ctx->vol->mft_record_count) {
                 if (eno < ctx->mft_bitmap.nbits) {
                     chkdsk_bitmap_set(&ctx->mft_bitmap, eno);
                 }
@@ -91,8 +88,55 @@ static bool attr_has_sparse_holes(const ntfs_attr_handle_t *attr) {
     if (!attr->non_resident) {
         return false;
     }
+    if (attr->runlist.count > 0 && attr->runlist.runs[0].vcn > 0) {
+        return true;
+    }
     return ntfs_runlist_physical_clusters(&attr->runlist) <
            ntfs_runlist_total_clusters(&attr->runlist);
+}
+
+/* Collect all leading/explicit/inter-run sparse holes within [0, max_vcns) */
+static ntfs_err_t collect_runlist_holes(const ntfs_runlist_t *rl, uint64_t max_vcns,
+                                        ntfs_runlist_t *out_holes) {
+    ntfs_vcn_t cursor = 0;
+    for (size_t i = 0; i < rl->count; i++) {
+        ntfs_vcn_t rv = rl->runs[i].vcn;
+        uint64_t rlen = rl->runs[i].len;
+        if ((uint64_t)cursor >= max_vcns) {
+            break;
+        }
+        if (rv > cursor) {
+            uint64_t gap = (uint64_t)(rv - cursor);
+            if ((uint64_t)cursor + gap > max_vcns) {
+                gap = max_vcns - (uint64_t)cursor;
+            }
+            if (gap > 0) {
+                ntfs_err_t e = ntfs_runlist_append(out_holes, cursor, NTFS_LCN_HOLE, gap);
+                if (e != NTFS_OK) {
+                    return e;
+                }
+            }
+            cursor = rv;
+        }
+        if (rl->runs[i].lcn == NTFS_LCN_HOLE) {
+            uint64_t hlen = rlen;
+            if ((uint64_t)rv < max_vcns) {
+                if ((uint64_t)rv + hlen > max_vcns) {
+                    hlen = max_vcns - (uint64_t)rv;
+                }
+                if (hlen > 0) {
+                    ntfs_err_t e = ntfs_runlist_append(out_holes, rv, NTFS_LCN_HOLE, hlen);
+                    if (e != NTFS_OK) {
+                        return e;
+                    }
+                }
+            }
+        }
+        if (rv + (ntfs_vcn_t)rlen > cursor) {
+            cursor = rv + (ntfs_vcn_t)rlen;
+        }
+    }
+    return NTFS_OK;
 }
 
 static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t mft_no,
@@ -154,27 +198,70 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
         }
     }
 
-    if (false_free > 0 || false_alloc > 0 || orig_data_size < expected_bytes) {
+    uint32_t cs = ctx->boot.bytes_per_cluster;
+    uint64_t need_clusters = ((uint64_t)expected_bytes + (uint64_t)cs - 1ULL) / (uint64_t)cs;
+    bool vol_bm_needs_bootstrap =
+        (mft_no == NTFS_MFT_BITMAP && ctx->vol->alloc == NULL &&
+         (!bm_attr.non_resident || bm_attr.allocated_size < expected_bytes ||
+          attr_has_sparse_holes(&bm_attr) ||
+          ntfs_runlist_physical_clusters(&bm_attr.runlist) < need_clusters));
+
+    ntfs_err_t ret = NTFS_OK;
+    if (false_free > 0 || false_alloc > 0 || orig_data_size < expected_bytes || vol_bm_needs_bootstrap) {
         bool fixed = false;
         if (ctx->opts.fix) {
             bool ready_to_write = true;
-            if (mft_no == NTFS_MFT_BITMAP && ctx->vol->alloc == NULL &&
-                (!bm_attr.non_resident || bm_attr.allocated_size < expected_bytes)) {
+            if (vol_bm_needs_bootstrap) {
                 /*
-                 * Bootstrap growth of Volume $Bitmap before vol->alloc exists:
-                 * allocate needed clusters directly from ctx->vol_bitmap (skipping bad_bitmap & LCN 0),
-                 * mark them in both ctx->vol_bitmap and merged_bm, and persist the non-resident runlist.
+                 * Bootstrap growth/materialization of Volume $Bitmap before vol->alloc exists:
+                 * allocate needed clusters (for any leading/interior holes and tail) directly from
+                 * ctx->vol_bitmap (skipping bad_bitmap & LCN 0), mark them in both ctx->vol_bitmap
+                 * and merged_bm, and persist the non-resident runlist.
                  */
-                uint32_t cs = ctx->boot.bytes_per_cluster;
-                uint64_t need_clusters = ((uint64_t)expected_bytes + (uint64_t)cs - 1ULL) / (uint64_t)cs;
                 if (!bm_attr.non_resident) {
                     ntfs_runlist_free(&bm_attr.runlist);
                     ntfs_runlist_init(&bm_attr.runlist);
                 }
+                uint64_t scan = 1ULL;
+                /* 1. Materialize any leading or interior sparse holes within [0, need_clusters) */
+                ntfs_runlist_t holes;
+                ntfs_runlist_init(&holes);
+                if (collect_runlist_holes(&bm_attr.runlist, need_clusters, &holes) != NTFS_OK) {
+                    ready_to_write = false;
+                }
+                for (size_t hi = 0; hi < holes.count && ready_to_write; hi++) {
+                    ntfs_runlist_t fill;
+                    ntfs_runlist_init(&fill);
+                    uint64_t rem = holes.runs[hi].len;
+                    ntfs_vcn_t hvcn = holes.runs[hi].vcn;
+                    while (rem > 0 && scan < ctx->boot.total_clusters) {
+                        if (!chkdsk_bitmap_get(&ctx->vol_bitmap, scan) &&
+                            !chkdsk_bitmap_get(&ctx->bad_bitmap, scan)) {
+                            if (ntfs_runlist_append(&fill, hvcn, (ntfs_lcn_t)scan, 1ULL) != NTFS_OK) {
+                                ready_to_write = false;
+                                break;
+                            }
+                            chkdsk_bitmap_set(&ctx->vol_bitmap, scan);
+                            if ((scan >> 3) < expected_bytes) {
+                                merged_bm[scan >> 3] |= (uint8_t)(1u << (scan & 7u));
+                            }
+                            hvcn++;
+                            rem--;
+                        }
+                        scan++;
+                    }
+                    if (rem > 0 || !ready_to_write ||
+                        ntfs_runlist_merge(&bm_attr.runlist, &fill) != NTFS_OK) {
+                        ready_to_write = false;
+                    }
+                    ntfs_runlist_free(&fill);
+                }
+                ntfs_runlist_free(&holes);
+
+                /* 2. Append any missing tail clusters up to need_clusters */
                 uint64_t have_clusters = ntfs_runlist_total_clusters(&bm_attr.runlist);
                 ntfs_vcn_t next_vcn = (ntfs_vcn_t)have_clusters;
-                uint64_t scan = 1ULL;
-                while (have_clusters < need_clusters && scan < ctx->boot.total_clusters) {
+                while (ready_to_write && have_clusters < need_clusters && scan < ctx->boot.total_clusters) {
                     if (!chkdsk_bitmap_get(&ctx->vol_bitmap, scan) &&
                         !chkdsk_bitmap_get(&ctx->bad_bitmap, scan)) {
                         if (ntfs_runlist_append(&bm_attr.runlist, next_vcn,
@@ -191,7 +278,8 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                     }
                     scan++;
                 }
-                if (ready_to_write && have_clusters >= need_clusters) {
+                if (ready_to_write && have_clusters >= need_clusters &&
+                    ntfs_runlist_physical_clusters(&bm_attr.runlist) >= need_clusters) {
                     bm_attr.non_resident = true;
                     bm_attr.allocated_size = have_clusters * (uint64_t)cs;
                     bm_attr.data_size = expected_bytes;
@@ -218,6 +306,9 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                     fixed = true;
                 }
             }
+            if (!fixed) {
+                ret = NTFS_ERR_IO;
+            }
         }
         if (report_findings) {
             if (orig_data_size < expected_bytes) {
@@ -241,7 +332,7 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
     free(merged_bm);
     free(disk_bm);
     ntfs_attr_close(&bm_attr);
-    return NTFS_OK;
+    return ret;
 }
 
 /*
@@ -282,16 +373,13 @@ static bool grow_and_write_mft_bitmap_safe(chkdsk_ctx_t *ctx) {
         ntfs_runlist_free(&bm_attr.runlist);
         ntfs_runlist_init(&bm_attr.runlist);
     } else {
-        /* Fill any sparse holes in the existing runlist */
+        /* Fill any leading, explicit, or inter-run sparse holes in the existing runlist */
         ntfs_runlist_t holes;
         ntfs_runlist_init(&holes);
-        for (size_t i = 0; i < bm_attr.runlist.count && alloc_ok; i++) {
-            if (bm_attr.runlist.runs[i].lcn == NTFS_LCN_HOLE) {
-                if (ntfs_runlist_append(&holes, bm_attr.runlist.runs[i].vcn,
-                                        NTFS_LCN_HOLE, bm_attr.runlist.runs[i].len) != NTFS_OK) {
-                    alloc_ok = false;
-                }
-            }
+        uint64_t cur_total = ntfs_runlist_total_clusters(&bm_attr.runlist);
+        uint64_t hole_bound = (cur_total > need_clusters) ? cur_total : need_clusters;
+        if (collect_runlist_holes(&bm_attr.runlist, hole_bound, &holes) != NTFS_OK) {
+            alloc_ok = false;
         }
         for (size_t i = 0; i < holes.count && alloc_ok; i++) {
             ntfs_runlist_t fill;
@@ -391,9 +479,14 @@ ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings) {
 
     ntfs_attr_handle_t mft_bm;
     if (ntfs_attr_open(ctx->vol, NTFS_MFT_MFT, NTFS_AT_BITMAP, NULL, 0, &mft_bm) == NTFS_OK) {
+        uint32_t cs = ctx->boot.bytes_per_cluster;
+        uint64_t mft_need_clusters =
+            ((uint64_t)mft_expected_bytes + (uint64_t)cs - 1ULL) / (uint64_t)cs;
         bool non_sparse = !attr_has_sparse_holes(&mft_bm);
         bool can_inplace = non_sparse && mft_bm.data_size >= mft_expected_bytes &&
-                           (!mft_bm.non_resident || mft_bm.allocated_size >= mft_expected_bytes);
+                           (!mft_bm.non_resident ||
+                            (mft_bm.allocated_size >= mft_expected_bytes &&
+                             ntfs_runlist_physical_clusters(&mft_bm.runlist) >= mft_need_clusters));
         if (can_inplace) {
             ntfs_attr_close(&mft_bm);
             (void)verify_and_sync_bitmap_attr(ctx, NTFS_MFT_MFT, NTFS_AT_BITMAP, "$MFT",
@@ -422,25 +515,52 @@ ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings) {
                 }
                 free(disk_bm);
             }
-            /* Patch existing non-sparse prefix in-place before Step 1 so no false-free bit can be allocated */
-            if (non_sparse && mft_orig_data_size > 0 && ctx->mft_bitmap.bits != NULL) {
-                size_t prefix_len = (mft_orig_data_size < mft_expected_bytes)
-                                        ? (size_t)mft_orig_data_size
-                                        : mft_expected_bytes;
-                if (!mft_bm.non_resident || mft_bm.allocated_size >= prefix_len) {
+            /* Patch all existing physical bytes in-place before Step 1 so no false-free user FRS can be picked */
+            if (mft_orig_data_size > 0 && ctx->mft_bitmap.bits != NULL) {
+                if (!mft_bm.non_resident) {
+                    size_t prefix_len = (mft_orig_data_size < mft_expected_bytes)
+                                            ? (size_t)mft_orig_data_size
+                                            : mft_expected_bytes;
                     size_t pw = 0;
                     (void)ntfs_attr_pwrite(&mft_bm, ctx->mft_bitmap.bits, prefix_len, 0, &pw);
+                } else {
+                    uint64_t limit = mft_orig_data_size;
+                    if ((uint64_t)mft_expected_bytes < limit) {
+                        limit = (uint64_t)mft_expected_bytes;
+                    }
+                    if (mft_bm.allocated_size < limit) {
+                        limit = mft_bm.allocated_size;
+                    }
+                    for (size_t ri = 0; ri < mft_bm.runlist.count; ri++) {
+                        if (mft_bm.runlist.runs[ri].lcn == NTFS_LCN_HOLE) {
+                            continue;
+                        }
+                        uint64_t r_start = (uint64_t)mft_bm.runlist.runs[ri].vcn * (uint64_t)cs;
+                        uint64_t r_end = r_start + mft_bm.runlist.runs[ri].len * (uint64_t)cs;
+                        if (r_start >= limit) {
+                            break;
+                        }
+                        if (r_end > limit) {
+                            r_end = limit;
+                        }
+                        if (r_end > r_start) {
+                            size_t pw = 0;
+                            (void)ntfs_attr_pwrite(&mft_bm, ctx->mft_bitmap.bits + r_start,
+                                                   (size_t)(r_end - r_start), r_start, &pw);
+                        }
+                    }
                 }
             }
             ntfs_attr_close(&mft_bm);
         }
     }
 
-    /* Step 1: Reconstruct Volume $Bitmap and init vol->alloc */
-    (void)verify_and_sync_bitmap_attr(ctx, NTFS_MFT_BITMAP, NTFS_AT_DATA, "Volume $Bitmap",
-                                      &ctx->vol_bitmap, &ctx->bad_bitmap, true, report_findings);
+    /* Step 1: Reconstruct Volume $Bitmap and init vol->alloc ONLY if $Bitmap synced cleanly */
+    ntfs_err_t vol_bm_err = verify_and_sync_bitmap_attr(
+        ctx, NTFS_MFT_BITMAP, NTFS_AT_DATA, "Volume $Bitmap",
+        &ctx->vol_bitmap, &ctx->bad_bitmap, true, report_findings);
     sync_live_exts_to_mft_bitmap(ctx, NTFS_MFT_BITMAP, NULL, 0);
-    if (ctx->vol->alloc == NULL) {
+    if (vol_bm_err == NTFS_OK && ctx->vol->alloc == NULL) {
         (void)ntfs_alloc_init(ctx->vol, ctx->vol->opts.mft_zone_tier, &ctx->vol->alloc);
     }
 

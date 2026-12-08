@@ -489,6 +489,7 @@ static bool stage3_splice_live_al(uint8_t *orig_frs, const uint8_t *live_frs, ui
         memset(orig_frs + used + delta, 0, (size_t)(-delta));
     }
     memcpy(orig_frs + ooff, live_frs + loff, lh.length);
+    ntfs_put_le16(orig_frs + ooff + 0x0Eu, oh.instance);
     ntfs_put_le32(orig_frs + 0x18u, (uint32_t)((int64_t)used + delta));
     return true;
 }
@@ -756,8 +757,11 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
                     free(live_frs);
                 }
             }
-            if (al_restored && !restored_orig && nonres_new_al != NULL) {
-                (void)stage3_write_al_bytes(vol, nonres_new_al, nonres_new_len);
+            if (!restored_orig && nonres_new_al != NULL) {
+                ntfs_err_t re_err = stage3_write_al_bytes(vol, nonres_new_al, nonres_new_len);
+                if (re_err != NTFS_OK && al_restored) {
+                    (void)stage3_write_al_bytes(vol, orig_al_buf, orig_al_len);
+                }
             }
         } else if (!orig_al_nr) {
             ntfs_runlist_t rb_al_rl;

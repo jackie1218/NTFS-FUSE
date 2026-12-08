@@ -225,11 +225,28 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                     ntfs_runlist_free(&bm_attr.runlist);
                     ntfs_runlist_init(&bm_attr.runlist);
                 }
+                /* 0. Trim any trailing pure-hole segments beyond need_clusters */
+                while (bm_attr.runlist.count > 0) {
+                    ntfs_run_t *last = &bm_attr.runlist.runs[bm_attr.runlist.count - 1u];
+                    if (last->lcn != NTFS_LCN_HOLE) {
+                        break;
+                    }
+                    if ((uint64_t)last->vcn >= need_clusters) {
+                        bm_attr.runlist.count--;
+                    } else if ((uint64_t)last->vcn + last->len > need_clusters) {
+                        last->len = need_clusters - (uint64_t)last->vcn;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
                 uint64_t scan = 1ULL;
-                /* 1. Materialize any leading or interior sparse holes within [0, need_clusters) */
+                /* 1. Materialize all leading/interior sparse holes across the full runlist */
                 ntfs_runlist_t holes;
                 ntfs_runlist_init(&holes);
-                if (collect_runlist_holes(&bm_attr.runlist, need_clusters, &holes) != NTFS_OK) {
+                uint64_t cur_total = ntfs_runlist_total_clusters(&bm_attr.runlist);
+                uint64_t hole_bound = (cur_total > need_clusters) ? cur_total : need_clusters;
+                if (collect_runlist_holes(&bm_attr.runlist, hole_bound, &holes) != NTFS_OK) {
                     ready_to_write = false;
                 }
                 for (size_t hi = 0; hi < holes.count && ready_to_write; hi++) {
@@ -282,7 +299,8 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                     scan++;
                 }
                 if (ready_to_write && have_clusters >= need_clusters &&
-                    ntfs_runlist_physical_clusters(&bm_attr.runlist) >= need_clusters) {
+                    ntfs_runlist_physical_clusters(&bm_attr.runlist) >= need_clusters &&
+                    !attr_has_sparse_holes(&bm_attr)) {
                     bm_attr.non_resident = true;
                     bm_attr.allocated_size = have_clusters * (uint64_t)cs;
                     bm_attr.data_size = expected_bytes;
@@ -441,14 +459,16 @@ static bool grow_and_write_mft_bitmap_safe(chkdsk_ctx_t *ctx) {
         sync_live_exts_to_mft_bitmap(ctx, NTFS_MFT_MFT, NULL, 0);
 
         if (perr == NTFS_OK) {
-            if (ctx->vol->alloc != NULL) {
-                (void)ntfs_alloc_flush(ctx->vol->alloc);
+            bool flush_ok = true;
+            if (ctx->vol->alloc != NULL && ntfs_alloc_flush(ctx->vol->alloc) != NTFS_OK) {
+                flush_ok = false;
             }
             size_t write_len = (ctx->mft_bitmap.nbytes < expected_bytes)
                                    ? ctx->mft_bitmap.nbytes
                                    : expected_bytes;
             size_t written = 0;
-            if (ntfs_attr_pwrite(&bm_attr, ctx->mft_bitmap.bits, write_len, 0, &written) == NTFS_OK &&
+            if (flush_ok &&
+                ntfs_attr_pwrite(&bm_attr, ctx->mft_bitmap.bits, write_len, 0, &written) == NTFS_OK &&
                 written == write_len) {
                 ok = true;
             }
@@ -505,6 +525,10 @@ ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings) {
             ntfs_attr_close(&mft_bm);
             mft_bm_err = verify_and_sync_bitmap_attr(ctx, NTFS_MFT_MFT, NTFS_AT_BITMAP, "$MFT",
                                                      &ctx->mft_bitmap, NULL, false, report_findings);
+            if (mft_bm_err != NTFS_OK) {
+                ctx->unfixable_errors = true;
+                return mft_bm_err;
+            }
             mft_bm_synced_first = true;
         } else {
             mft_bm_need_step2 = true;
@@ -530,13 +554,17 @@ ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings) {
                 free(disk_bm);
             }
             /* Patch all existing physical bytes in-place before Step 1 so no false-free user FRS can be picked */
+            bool prefix_ok = true;
             if (mft_orig_data_size > 0 && ctx->mft_bitmap.bits != NULL) {
                 if (!mft_bm.non_resident) {
                     size_t prefix_len = (mft_orig_data_size < mft_expected_bytes)
                                             ? (size_t)mft_orig_data_size
                                             : mft_expected_bytes;
                     size_t pw = 0;
-                    (void)ntfs_attr_pwrite(&mft_bm, ctx->mft_bitmap.bits, prefix_len, 0, &pw);
+                    if (ntfs_attr_pwrite(&mft_bm, ctx->mft_bitmap.bits, prefix_len, 0, &pw) != NTFS_OK ||
+                        pw != prefix_len) {
+                        prefix_ok = false;
+                    }
                 } else {
                     uint64_t aligned_alloc = (mft_bm.allocated_size / (uint64_t)cs) * (uint64_t)cs;
                     uint64_t limit = mft_orig_data_size;
@@ -546,7 +574,7 @@ ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings) {
                     if (aligned_alloc < limit) {
                         limit = aligned_alloc;
                     }
-                    for (size_t ri = 0; ri < mft_bm.runlist.count; ri++) {
+                    for (size_t ri = 0; ri < mft_bm.runlist.count && prefix_ok; ri++) {
                         if (mft_bm.runlist.runs[ri].lcn == NTFS_LCN_HOLE) {
                             continue;
                         }
@@ -559,14 +587,43 @@ ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings) {
                             r_end = limit;
                         }
                         if (r_end > r_start) {
+                            size_t want = (size_t)(r_end - r_start);
                             size_t pw = 0;
-                            (void)ntfs_attr_pwrite(&mft_bm, ctx->mft_bitmap.bits + r_start,
-                                                   (size_t)(r_end - r_start), r_start, &pw);
+                            if (ntfs_attr_pwrite(&mft_bm, ctx->mft_bitmap.bits + r_start,
+                                                 want, r_start, &pw) != NTFS_OK ||
+                                pw != want) {
+                                prefix_ok = false;
+                            }
                         }
                     }
                 }
             }
             ntfs_attr_close(&mft_bm);
+            if (!prefix_ok) {
+                if (report_findings) {
+                    if (mft_orig_data_size < mft_expected_bytes) {
+                        chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, false, NTFS_MFT_MFT,
+                                           "$MFT bitmap was truncated (%llu < %zu bytes).",
+                                           (unsigned long long)mft_orig_data_size, mft_expected_bytes);
+                    }
+                    if (mft_struct_corrupt) {
+                        chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, false, NTFS_MFT_MFT,
+                                           "$MFT bitmap has sparse/short allocation structure.");
+                    }
+                    if (mft_false_free > 0) {
+                        chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, false, NTFS_MFT_MFT,
+                                           "$MFT bitmap had %llu allocated bit(s) marked free.",
+                                           (unsigned long long)mft_false_free);
+                    }
+                    if (mft_false_alloc > 0) {
+                        chkdsk_add_finding(ctx, 3, CHKDSK_SEV_MINOR, false, NTFS_MFT_MFT,
+                                           "$MFT bitmap had %llu unused bit(s) marked allocated.",
+                                           (unsigned long long)mft_false_alloc);
+                    }
+                }
+                ctx->unfixable_errors = true;
+                return NTFS_ERR_IO;
+            }
         }
     }
 
@@ -754,7 +811,13 @@ ntfs_err_t chkdsk_post_stage3_system(chkdsk_ctx_t *ctx) {
      */
     if (ctx->opts.fix) {
         if (ctx->vol->alloc != NULL) {
-            (void)ntfs_alloc_flush(ctx->vol->alloc);
+            ntfs_err_t ferr = ntfs_alloc_flush(ctx->vol->alloc);
+            if (ferr != NTFS_OK) {
+                chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, false, NTFS_MFT_BITMAP,
+                                   "Failed to flush Volume $Bitmap after Stage 3: %s",
+                                   ntfs_strerror(ferr));
+                return ferr;
+            }
         }
         /*
          * Reload on-disk $Bitmap into ctx->vol_bitmap to pick up Stage 2-3 allocations,
@@ -762,6 +825,7 @@ ntfs_err_t chkdsk_post_stage3_system(chkdsk_ctx_t *ctx) {
          * cleanly free previously-bad non-live clusters without freeing live files.
          */
         chkdsk_bitmap_t disk_copy;
+        bool reloaded = false;
         if (chkdsk_bitmap_init(&disk_copy, ctx->vol_bitmap.nbits) == NTFS_OK) {
             if (reload_bitmap_from_attr(ctx->vol, NTFS_MFT_BITMAP, NTFS_AT_DATA, &disk_copy)) {
                 for (uint64_t c = 0; c < ctx->vol_bitmap.nbits; c++) {
@@ -773,8 +837,14 @@ ntfs_err_t chkdsk_post_stage3_system(chkdsk_ctx_t *ctx) {
                         }
                     }
                 }
+                reloaded = true;
             }
             chkdsk_bitmap_free(&disk_copy);
+        }
+        if (!reloaded) {
+            chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, false, NTFS_MFT_BITMAP,
+                               "Failed to reload Volume $Bitmap after Stage 3.");
+            return NTFS_ERR_IO;
         }
         (void)reload_bitmap_from_attr(ctx->vol, NTFS_MFT_MFT, NTFS_AT_BITMAP, &ctx->mft_bitmap);
     } else {
@@ -953,7 +1023,13 @@ ntfs_err_t chkdsk_stage45(chkdsk_ctx_t *ctx) {
 
     /* Flush & release vol->alloc before Stage 4/5 mutates $Bitmap directly */
     if (ctx->opts.fix && ctx->vol->alloc != NULL) {
-        (void)ntfs_alloc_flush(ctx->vol->alloc);
+        ntfs_err_t ferr = ntfs_alloc_flush(ctx->vol->alloc);
+        if (ferr != NTFS_OK) {
+            chkdsk_add_finding(ctx, 4, CHKDSK_SEV_ERROR, false, NTFS_MFT_BITMAP,
+                               "Failed to flush Volume $Bitmap before Stage 4/5: %s",
+                               ntfs_strerror(ferr));
+            return ferr;
+        }
         ntfs_alloc_destroy(ctx->vol->alloc);
         ctx->vol->alloc = NULL;
     }

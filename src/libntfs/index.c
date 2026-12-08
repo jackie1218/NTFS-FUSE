@@ -942,6 +942,25 @@ static ntfs_err_t idx_write_root_value(idx_ctx_t *ctx, const uint8_t *new_root,
 }
 
 /* Strip all ($INDEX_ALLOCATION | $BITMAP, ctx->idx_name) from base FRS, $ATTRIBUTE_LIST, and ext FRSs. */
+/* Helper: write updated $ATTRIBUTE_LIST bytes via ntfs_attr_pwrite + ntfs_attr_truncate. */
+static ntfs_err_t idx_al_write_bytes(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                                     const uint8_t *buf, size_t len) {
+    ntfs_attr_handle_t al_h;
+    ntfs_err_t err = ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h);
+    if (err != NTFS_OK) {
+        return err;
+    }
+    if (len > 0) {
+        size_t nw = 0;
+        err = ntfs_attr_pwrite(&al_h, buf, len, 0, &nw);
+    }
+    if (err == NTFS_OK && al_h.data_size > len) {
+        err = ntfs_attr_truncate(&al_h, len);
+    }
+    ntfs_attr_close(&al_h);
+    return err;
+}
+
 /* Splice live base-FRS $ATTRIBUTE_LIST record into orig_frs before rollback write. */
 static bool idx_splice_live_al(uint8_t *orig_frs, const uint8_t *live_frs, size_t frs_size) {
     ntfs_attr_hdr_t lhdr, ohdr;
@@ -1168,17 +1187,9 @@ static ntfs_err_t idx_strip_alloc_bitmap_across_al(idx_ctx_t *ctx) {
                 wrote_orig = true;
             }
             if (!wrote_orig && new_al) {
-                /* Keep on-disk AL coherent with live_frs if truncate/orig_frs failed */
-                ntfs_attr_handle_t al_re;
-                if (ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_ATTRIBUTE_LIST,
-                                   NULL, 0, &al_re) == NTFS_OK) {
-                    size_t nw = 0;
-                    if (nlen == 0 || ntfs_attr_pwrite(&al_re, new_al, nlen, 0, &nw) == NTFS_OK) {
-                        if (al_re.data_size > nlen) {
-                            (void)ntfs_attr_truncate(&al_re, nlen);
-                        }
-                    }
-                    ntfs_attr_close(&al_re);
+                /* Keep on-disk AL coherent with live_frs; if rewrite fails, restore clean al_buf */
+                if (idx_al_write_bytes(ctx->vol, ctx->mft_no, new_al, nlen) != NTFS_OK && al_buf) {
+                    (void)idx_al_write_bytes(ctx->vol, ctx->mft_no, al_buf, al_len);
                 }
             }
         }
@@ -1550,60 +1561,46 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx,
 
     /* Commit base FRS + $ATTRIBUTE_LIST */
     if (al_is_nr) {
-        bool base_written = false;
+        bool     base_written = false;
+        uint8_t *ia_al        = NULL;
+        size_t   ia_al_len    = 0;
         err = ntfs_mft_write_record(ctx->vol, ctx->mft_no, ctx->frs);
         if (err == NTFS_OK) {
             base_written = true;
             err = idx_al_register_attr(ctx, ctx->frs, NTFS_AT_INDEX_ALLOCATION, inst, base_ref);
         }
         if (err == NTFS_OK && has_bm_inst) {
+            /* Snapshot committed post-IA AL BEFORE attempting BM registration */
+            ntfs_attr_handle_t cur_al_h;
+            if (ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_ATTRIBUTE_LIST,
+                               NULL, 0, &cur_al_h) == NTFS_OK) {
+                if (cur_al_h.data_size > 0u && cur_al_h.data_size <= 262144u) {
+                    ia_al = (uint8_t *)malloc((size_t)cur_al_h.data_size);
+                    if (ia_al) {
+                        size_t got = 0;
+                        if (ntfs_attr_pread(&cur_al_h, ia_al,
+                                            (size_t)cur_al_h.data_size, 0, &got) == NTFS_OK) {
+                            ia_al_len = got;
+                        } else {
+                            free(ia_al);
+                            ia_al = NULL;
+                        }
+                    }
+                }
+                ntfs_attr_close(&cur_al_h);
+            }
             err = idx_al_register_attr(ctx, ctx->frs, NTFS_AT_BITMAP, bm_inst, base_ref);
         }
         if (err == NTFS_OK) {
             (void)ntfs_mft_read_record(ctx->vol, ctx->mft_no, ctx->frs);
-        }
-        if (err != NTFS_OK) {
+            free(ia_al);
+        } else {
             bool can_free_rl = !base_written;
             if (base_written) {
-                /* Snapshot live_al before overwriting non-res AL with orig_al */
-                uint8_t *live_al     = NULL;
-                size_t   live_al_len = 0;
-                {
-                    ntfs_attr_handle_t cur_al_h;
-                    if (ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_ATTRIBUTE_LIST,
-                                       NULL, 0, &cur_al_h) == NTFS_OK) {
-                        if (cur_al_h.data_size > 0u && cur_al_h.data_size <= 262144u) {
-                            live_al = (uint8_t *)malloc((size_t)cur_al_h.data_size);
-                            if (live_al) {
-                                size_t got = 0;
-                                if (ntfs_attr_pread(&cur_al_h, live_al,
-                                                    (size_t)cur_al_h.data_size, 0, &got) == NTFS_OK) {
-                                    live_al_len = got;
-                                } else {
-                                    free(live_al);
-                                    live_al = NULL;
-                                }
-                            }
-                        }
-                        ntfs_attr_close(&cur_al_h);
-                    }
-                }
                 /* Roll back non-res AL & restore orig_frs (restoring original SMALL $INDEX_ROOT too) */
                 ntfs_err_t al_rb_err = NTFS_ERR_INVAL;
                 if (orig_al) {
-                    ntfs_attr_handle_t al_rb;
-                    al_rb_err = ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_ATTRIBUTE_LIST,
-                                               NULL, 0, &al_rb);
-                    if (al_rb_err == NTFS_OK) {
-                        size_t nw = 0;
-                        if (orig_al_len > 0) {
-                            al_rb_err = ntfs_attr_pwrite(&al_rb, orig_al, orig_al_len, 0, &nw);
-                        }
-                        if (al_rb_err == NTFS_OK && al_rb.data_size > orig_al_len) {
-                            al_rb_err = ntfs_attr_truncate(&al_rb, orig_al_len);
-                        }
-                        ntfs_attr_close(&al_rb);
-                    }
+                    al_rb_err = idx_al_write_bytes(ctx->vol, ctx->mft_no, orig_al, orig_al_len);
                 }
                 bool can_write_orig = (al_rb_err == NTFS_OK);
                 if (can_write_orig) {
@@ -1621,28 +1618,20 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx,
                     can_free_rl = true;
                     wrote_orig  = true;
                 }
-                if (!wrote_orig && live_al) {
-                    /* Restore live_al so on-disk AL stays coherent with live_frs (never hybrid) */
-                    ntfs_attr_handle_t al_re;
-                    if (ntfs_attr_open(ctx->vol, ctx->mft_no, NTFS_AT_ATTRIBUTE_LIST,
-                                       NULL, 0, &al_re) == NTFS_OK) {
-                        size_t nw = 0;
-                        if (live_al_len == 0 ||
-                            ntfs_attr_pwrite(&al_re, live_al, live_al_len, 0, &nw) == NTFS_OK) {
-                            if (al_re.data_size > live_al_len) {
-                                (void)ntfs_attr_truncate(&al_re, live_al_len);
-                            }
-                        }
-                        ntfs_attr_close(&al_re);
+                if (!wrote_orig && ia_al) {
+                    /* Restore committed post-IA AL; if rewrite fails on MFT EIO, restore clean orig_al */
+                    if (idx_al_write_bytes(ctx->vol, ctx->mft_no, ia_al, ia_al_len) != NTFS_OK &&
+                        al_rb_err == NTFS_OK && orig_al) {
+                        (void)idx_al_write_bytes(ctx->vol, ctx->mft_no, orig_al, orig_al_len);
                     }
                 }
-                free(live_al);
             } else {
                 memcpy(ctx->frs, orig_frs, ctx->frs_size);
             }
             if (can_free_rl) {
                 (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
             }
+            free(ia_al);
             free(orig_al);
             free(orig_frs);
             ntfs_runlist_free(&rl);
@@ -4216,15 +4205,8 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                 wrote_orig = true;
             }
             if (!wrote_orig && new_al) {
-                ntfs_attr_handle_t al_re;
-                if (ntfs_attr_open(vol, dir_mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_re) == NTFS_OK) {
-                    size_t nw = 0;
-                    if (new_al_len == 0 || ntfs_attr_pwrite(&al_re, new_al, new_al_len, 0, &nw) == NTFS_OK) {
-                        if (al_re.data_size > new_al_len) {
-                            (void)ntfs_attr_truncate(&al_re, new_al_len);
-                        }
-                    }
-                    ntfs_attr_close(&al_re);
+                if (idx_al_write_bytes(vol, dir_mft_no, new_al, new_al_len) != NTFS_OK && al_buf) {
+                    (void)idx_al_write_bytes(vol, dir_mft_no, al_buf, al_len);
                 }
             }
             can_write_orig = false; /* Already handled write above */

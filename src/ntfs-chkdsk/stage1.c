@@ -407,10 +407,22 @@ static void rollback_replacement_runs(chkdsk_ctx_t *ctx, const ntfs_runlist_t *r
     }
 }
 
-/* Sync non-bad_bitmap clusters from vol->alloc ($Bitmap) back into ctx->vol_bitmap */
+/* Sync non-bad_bitmap clusters from vol->alloc (authoritative in-memory $Bitmap) into ctx->vol_bitmap */
 static void sync_vol_bitmap_from_alloc(chkdsk_ctx_t *ctx) {
     if (ctx->vol->alloc != NULL) {
-        (void)ntfs_alloc_flush(ctx->vol->alloc);
+        for (uint64_t c = 0; c < ctx->vol_bitmap.nbits; c++) {
+            if (!chkdsk_bitmap_get(&ctx->bad_bitmap, c)) {
+                bool is_alloc = false;
+                if (ntfs_bitmap_is_allocated(ctx->vol->alloc, (ntfs_lcn_t)c, &is_alloc) == NTFS_OK) {
+                    if (is_alloc) {
+                        chkdsk_bitmap_set(&ctx->vol_bitmap, c);
+                    } else {
+                        chkdsk_bitmap_clear(&ctx->vol_bitmap, c);
+                    }
+                }
+            }
+        }
+        return;
     }
     ntfs_attr_handle_t bm_attr;
     if (ntfs_attr_open(ctx->vol, NTFS_MFT_BITMAP, NTFS_AT_DATA, NULL, 0, &bm_attr) != NTFS_OK) {

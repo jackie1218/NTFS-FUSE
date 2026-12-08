@@ -1064,23 +1064,25 @@ ntfs_err_t ntfs_reparse_set(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
                                                         orig_al, orig_al_len);
                 can_write_orig = false; /* Already written (or left live_frs + live_al intact) */
             } else {
-                /* Snapshot actual on-disk live_al before overwriting AL with orig_al */
-                ntfs_attr_handle_t cur_al_h;
-                if (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &cur_al_h) == NTFS_OK) {
-                    if (cur_al_h.data_size > 0u && cur_al_h.data_size <= 262144u) {
-                        live_al = (uint8_t *)malloc((size_t)cur_al_h.data_size);
-                        if (live_al) {
-                            size_t got = 0;
-                            if (ntfs_attr_pread(&cur_al_h, live_al, (size_t)cur_al_h.data_size,
-                                                0, &got) == NTFS_OK) {
-                                live_al_len = got;
-                            } else {
-                                free(live_al);
-                                live_al = NULL;
+                /* Snapshot actual on-disk live_al ONLY if AL commit succeeded (pwrite_started) */
+                if (pwrite_started) {
+                    ntfs_attr_handle_t cur_al_h;
+                    if (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &cur_al_h) == NTFS_OK) {
+                        if (cur_al_h.data_size > 0u && cur_al_h.data_size <= 262144u) {
+                            live_al = (uint8_t *)malloc((size_t)cur_al_h.data_size);
+                            if (live_al) {
+                                size_t got = 0;
+                                if (ntfs_attr_pread(&cur_al_h, live_al, (size_t)cur_al_h.data_size,
+                                                    0, &got) == NTFS_OK) {
+                                    live_al_len = got;
+                                } else {
+                                    free(live_al);
+                                    live_al = NULL;
+                                }
                             }
                         }
+                        ntfs_attr_close(&cur_al_h);
                     }
-                    ntfs_attr_close(&cur_al_h);
                 }
                 al_rb_err = rp_al_write_bytes(vol, mft_no, orig_al, orig_al_len);
                 if (al_rb_err != NTFS_OK ||
@@ -1112,8 +1114,11 @@ ntfs_err_t ntfs_reparse_set(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
             }
         }
         if (has_al && orig_al_nr && !wrote_orig && live_al) {
-            /* Keep on-disk AL coherent with actual post-spill live_frs (never hybrid) */
-            (void)rp_al_write_bytes(vol, mft_no, live_al, live_al_len);
+            /* Keep on-disk AL coherent with actual post-spill live_frs; restore orig_al on EIO */
+            if (rp_al_write_bytes(vol, mft_no, live_al, live_al_len) != NTFS_OK &&
+                al_rb_err == NTFS_OK && orig_al) {
+                (void)rp_al_write_bytes(vol, mft_no, orig_al, orig_al_len);
+            }
         }
         free(live_al);
         ntfs_runlist_free(&rb_al_rl);
@@ -1346,7 +1351,9 @@ ntfs_err_t ntfs_reparse_delete(ntfs_volume_t *vol, ntfs_mft_no_t mft_no) {
                 wrote_orig = true;
             }
             if (!wrote_orig && new_al) {
-                (void)rp_al_write_bytes(vol, mft_no, new_al, new_al_len);
+                if (rp_al_write_bytes(vol, mft_no, new_al, new_al_len) != NTFS_OK && orig_al) {
+                    (void)rp_al_write_bytes(vol, mft_no, orig_al, orig_al_len);
+                }
             }
         } else {
             (void)ntfs_mft_write_record(vol, mft_no, orig_frs);

@@ -137,16 +137,99 @@ static bool runlist_has_crosslink(const chkdsk_ctx_t *ctx, const ntfs_runlist_t 
     return false;
 }
 
-static void mark_attr_crosslinks_resolved(chkdsk_ctx_t *ctx, ntfs_mft_no_t base_frs,
-                                          uint32_t attr_type) {
-    for (size_t i = 0; i < ctx->crosslink_count; i++) {
-        chkdsk_crosslink_t *cl = &ctx->crosslinks[i];
-        if (!cl->resolved && cl->base_frs == base_frs &&
-            cl->attr_type == attr_type && cl->attr_name_len == 0u) {
-            cl->resolved = true;
-            ctx->stat_crosslinks_resolved++;
+static void remove_single_lcn_from_crosslink(chkdsk_ctx_t *ctx, size_t idx, ntfs_lcn_t old_lcn) {
+    chkdsk_crosslink_t *cl = &ctx->crosslinks[idx];
+    if (cl->len <= 1ULL) {
+        cl->resolved = true;
+    } else if (old_lcn == cl->lcn) {
+        cl->lcn++;
+        cl->vcn++;
+        cl->len--;
+    } else if (old_lcn == cl->lcn + (ntfs_lcn_t)cl->len - 1) {
+        cl->len--;
+    } else {
+        /* Split interior cluster out into [lcn..old_lcn) and [old_lcn+1..end) */
+        if (ctx->crosslink_count == ctx->crosslink_cap) {
+            size_t ncap = (ctx->crosslink_cap == 0) ? 16u : ctx->crosslink_cap * 2u;
+            chkdsk_crosslink_t *nb = (chkdsk_crosslink_t *)realloc(
+                ctx->crosslinks, ncap * sizeof(*nb));
+            if (nb == NULL) {
+                return;
+            }
+            ctx->crosslinks = nb;
+            ctx->crosslink_cap = ncap;
+            cl = &ctx->crosslinks[idx];
+        }
+        uint64_t left_len = (uint64_t)(old_lcn - cl->lcn);
+        uint64_t right_len = cl->len - left_len - 1ULL;
+        chkdsk_crosslink_t right = *cl;
+        right.lcn = old_lcn + 1;
+        right.vcn = cl->vcn + (ntfs_vcn_t)(left_len + 1ULL);
+        right.len = right_len;
+        right.resolved = false;
+        cl->len = left_len;
+        ctx->crosslinks[ctx->crosslink_count++] = right;
+    }
+    ctx->stat_crosslinks_resolved++;
+}
+
+static void resolve_vacated_bitmap_crosslinks(chkdsk_ctx_t *ctx, ntfs_mft_no_t base_frs,
+                                              uint32_t attr_type,
+                                              const ntfs_lcn_t *vacated_lcns, size_t vacated_cnt,
+                                              uint8_t *merged_bm, size_t merged_bm_bytes) {
+    for (size_t vi = 0; vi < vacated_cnt; vi++) {
+        ntfs_lcn_t old_lcn = vacated_lcns[vi];
+        bool handled = false;
+        /* (a) Prefer resolving an entry owned by this bitmap attribute */
+        for (size_t i = 0; i < ctx->crosslink_count; i++) {
+            const chkdsk_crosslink_t *cl = &ctx->crosslinks[i];
+            if (!cl->resolved && cl->base_frs == base_frs &&
+                cl->attr_type == attr_type && cl->attr_name_len == 0u &&
+                old_lcn >= cl->lcn && old_lcn < cl->lcn + (ntfs_lcn_t)cl->len) {
+                remove_single_lcn_from_crosslink(ctx, i, old_lcn);
+                handled = true;
+                break;
+            }
+        }
+        if (handled) {
+            continue;
+        }
+        /* (b) Bitmap was primary claimant: promote first unresolved claimant on old_lcn */
+        for (size_t i = 0; i < ctx->crosslink_count; i++) {
+            const chkdsk_crosslink_t *cl = &ctx->crosslinks[i];
+            if (!cl->resolved &&
+                old_lcn >= cl->lcn && old_lcn < cl->lcn + (ntfs_lcn_t)cl->len) {
+                remove_single_lcn_from_crosslink(ctx, i, old_lcn);
+                handled = true;
+                break;
+            }
+        }
+        if (handled) {
+            continue;
+        }
+        /* (c) Pure self-crosslink with all bitmap VCNs vacated: free old_lcn */
+        if (old_lcn > 0 && (uint64_t)old_lcn < ctx->vol_bitmap.nbits) {
+            chkdsk_bitmap_clear(&ctx->vol_bitmap, (uint64_t)old_lcn);
+            if (merged_bm != NULL && !chkdsk_bitmap_get(&ctx->bad_bitmap, (uint64_t)old_lcn) &&
+                ((uint64_t)old_lcn >> 3) < merged_bm_bytes) {
+                merged_bm[(uint64_t)old_lcn >> 3] &= (uint8_t)~(1u << ((uint64_t)old_lcn & 7u));
+            }
         }
     }
+}
+
+static bool append_vacated_lcn(ntfs_lcn_t **arr, size_t *cnt, size_t *cap, ntfs_lcn_t lcn) {
+    if (*cnt == *cap) {
+        size_t ncap = (*cap == 0) ? 8u : (*cap) * 2u;
+        ntfs_lcn_t *nb = (ntfs_lcn_t *)realloc(*arr, ncap * sizeof(*nb));
+        if (nb == NULL) {
+            return false;
+        }
+        *arr = nb;
+        *cap = ncap;
+    }
+    (*arr)[(*cnt)++] = lcn;
+    return true;
 }
 
 static void trim_trailing_runlist_holes(ntfs_runlist_t *rl, uint64_t min_vcns) {
@@ -316,6 +399,12 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                 trim_trailing_runlist_holes(&bm_attr.runlist, need_clusters);
 
                 uint64_t scan = 1ULL;
+                ntfs_runlist_t new_runs;
+                ntfs_runlist_init(&new_runs);
+                ntfs_lcn_t *vacated_lcns = NULL;
+                size_t vacated_cnt = 0;
+                size_t vacated_cap = 0;
+
                 /* 0b. Relocate any cross-linked VCNs off shared clusters BEFORE writing bitmap bytes */
                 if (bm_has_crosslink) {
                     ntfs_runlist_t reloc;
@@ -334,7 +423,9 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                             while (scan < ctx->boot.total_clusters) {
                                 if (!chkdsk_bitmap_get(&ctx->vol_bitmap, scan) &&
                                     !chkdsk_bitmap_get(&ctx->bad_bitmap, scan)) {
-                                    if (ntfs_runlist_append(&reloc, cur_vcn, (ntfs_lcn_t)scan, 1ULL) != NTFS_OK) {
+                                    if (!append_vacated_lcn(&vacated_lcns, &vacated_cnt, &vacated_cap, cur_lcn) ||
+                                        ntfs_runlist_append(&reloc, cur_vcn, (ntfs_lcn_t)scan, 1ULL) != NTFS_OK ||
+                                        ntfs_runlist_append(&new_runs, cur_vcn, (ntfs_lcn_t)scan, 1ULL) != NTFS_OK) {
                                         ready_to_write = false;
                                         break;
                                     }
@@ -376,7 +467,8 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                     while (rem > 0 && scan < ctx->boot.total_clusters) {
                         if (!chkdsk_bitmap_get(&ctx->vol_bitmap, scan) &&
                             !chkdsk_bitmap_get(&ctx->bad_bitmap, scan)) {
-                            if (ntfs_runlist_append(&fill, hvcn, (ntfs_lcn_t)scan, 1ULL) != NTFS_OK) {
+                            if (ntfs_runlist_append(&fill, hvcn, (ntfs_lcn_t)scan, 1ULL) != NTFS_OK ||
+                                ntfs_runlist_append(&new_runs, hvcn, (ntfs_lcn_t)scan, 1ULL) != NTFS_OK) {
                                 ready_to_write = false;
                                 break;
                             }
@@ -404,6 +496,8 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                     if (!chkdsk_bitmap_get(&ctx->vol_bitmap, scan) &&
                         !chkdsk_bitmap_get(&ctx->bad_bitmap, scan)) {
                         if (ntfs_runlist_append(&bm_attr.runlist, next_vcn,
+                                                (ntfs_lcn_t)scan, 1ULL) != NTFS_OK ||
+                            ntfs_runlist_append(&new_runs, next_vcn,
                                                 (ntfs_lcn_t)scan, 1ULL) != NTFS_OK) {
                             ready_to_write = false;
                             break;
@@ -417,6 +511,35 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                     }
                     scan++;
                 }
+
+                /* 3. Pre-write merged_bm slices to newly allocated clusters BEFORE persisting FRS 6 */
+                if (ready_to_write && new_runs.count > 0) {
+                    uint8_t *cbuf = (uint8_t *)malloc(cs);
+                    if (cbuf == NULL) {
+                        ready_to_write = false;
+                    } else {
+                        for (size_t ri = 0; ri < new_runs.count && ready_to_write; ri++) {
+                            if (new_runs.runs[ri].lcn == NTFS_LCN_HOLE) {
+                                continue;
+                            }
+                            for (uint64_t k = 0; k < new_runs.runs[ri].len && ready_to_write; k++) {
+                                memset(cbuf, 0, cs);
+                                uint64_t boff = (uint64_t)(new_runs.runs[ri].vcn + (ntfs_vcn_t)k) * (uint64_t)cs;
+                                if (boff < expected_bytes) {
+                                    size_t avail = expected_bytes - (size_t)boff;
+                                    size_t n = (avail < (size_t)cs) ? avail : (size_t)cs;
+                                    memcpy(cbuf, merged_bm + boff, n);
+                                }
+                                uint64_t doff = (uint64_t)(new_runs.runs[ri].lcn + (ntfs_lcn_t)k) * (uint64_t)cs;
+                                if (ntfs_io_pwrite(ctx->vol->io, cbuf, cs, doff) != NTFS_OK) {
+                                    ready_to_write = false;
+                                }
+                            }
+                        }
+                        free(cbuf);
+                    }
+                }
+
                 if (ready_to_write && have_clusters >= need_clusters &&
                     ntfs_runlist_physical_clusters(&bm_attr.runlist) >= need_clusters &&
                     !attr_has_sparse_holes(&bm_attr)) {
@@ -426,10 +549,28 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                     bm_attr.initialized_size = expected_bytes;
                     if (ntfs_attr_persist_nonresident(&bm_attr) != NTFS_OK) {
                         ready_to_write = false;
+                    } else if (vacated_cnt > 0) {
+                        resolve_vacated_bitmap_crosslinks(ctx, NTFS_MFT_BITMAP, NTFS_AT_DATA,
+                                                          vacated_lcns, vacated_cnt,
+                                                          merged_bm, expected_bytes);
                     }
                 } else {
                     ready_to_write = false;
                 }
+
+                if (!ready_to_write) {
+                    for (size_t ri = 0; ri < new_runs.count; ri++) {
+                        if (new_runs.runs[ri].lcn == NTFS_LCN_HOLE) {
+                            continue;
+                        }
+                        for (uint64_t k = 0; k < new_runs.runs[ri].len; k++) {
+                            chkdsk_bitmap_clear(&ctx->vol_bitmap,
+                                                (uint64_t)(new_runs.runs[ri].lcn + (ntfs_lcn_t)k));
+                        }
+                    }
+                }
+                free(vacated_lcns);
+                ntfs_runlist_free(&new_runs);
             } else if (bm_attr.data_size < expected_bytes) {
                 if (ntfs_attr_truncate(&bm_attr, expected_bytes) != NTFS_OK) {
                     ready_to_write = false;
@@ -444,9 +585,6 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
                 if (ntfs_attr_pwrite(&bm_attr, merged_bm, expected_bytes, 0, &written) == NTFS_OK &&
                     written == expected_bytes) {
                     fixed = true;
-                    if (bm_has_crosslink) {
-                        mark_attr_crosslinks_resolved(ctx, NTFS_MFT_BITMAP, NTFS_AT_DATA);
-                    }
                 }
             }
             if (!fixed) {
@@ -674,14 +812,17 @@ static ntfs_err_t relocate_mft_bitmap_crosslinks_inplace(chkdsk_ctx_t *ctx,
     if (err == NTFS_OK && (!ah.non_resident || ah.lowest_vcn != 0)) {
         err = NTFS_ERR_NOSPC;
     }
-    /* Refuse in-place rewrite if MFT #0 $BITMAP is multi-extent */
+    /* Refuse in-place rewrite unless MFT #0's $BITMAP extent matches mft_bm->runlist identically */
     if (err == NTFS_OK) {
         ntfs_runlist_t ext0_rl;
         ntfs_runlist_init(&ext0_rl);
         if (ntfs_runlist_decode(frs + aoff + ah.mapping_pairs_offset,
                                 ah.length - ah.mapping_pairs_offset,
                                 0, ctx->boot.total_clusters, &ext0_rl) != NTFS_OK ||
-            ntfs_runlist_total_clusters(&ext0_rl) < ntfs_runlist_total_clusters(&mft_bm->runlist)) {
+            ext0_rl.count != mft_bm->runlist.count ||
+            (ext0_rl.count > 0 &&
+             memcmp(ext0_rl.runs, mft_bm->runlist.runs,
+                    ext0_rl.count * sizeof(*ext0_rl.runs)) != 0)) {
             err = NTFS_ERR_NOSPC;
         }
         ntfs_runlist_free(&ext0_rl);
@@ -689,6 +830,9 @@ static ntfs_err_t relocate_mft_bitmap_crosslinks_inplace(chkdsk_ctx_t *ctx,
 
     ntfs_runlist_t reloc;
     ntfs_runlist_init(&reloc);
+    ntfs_lcn_t *vacated_lcns = NULL;
+    size_t vacated_cnt = 0;
+    size_t vacated_cap = 0;
     uint64_t scan = 1ULL;
     size_t expected_bytes = ctx->mft_bitmap.nbytes;
 
@@ -714,6 +858,10 @@ static ntfs_err_t relocate_mft_bitmap_crosslinks_inplace(chkdsk_ctx_t *ctx,
                         memcpy(cbuf, ctx->mft_bitmap.bits + boff, n);
                     }
                     err = ntfs_io_pwrite(ctx->vol->io, cbuf, cs, scan * (uint64_t)cs);
+                    if (err == NTFS_OK &&
+                        !append_vacated_lcn(&vacated_lcns, &vacated_cnt, &vacated_cap, cur_lcn)) {
+                        err = NTFS_ERR_NOMEM;
+                    }
                     if (err == NTFS_OK) {
                         err = ntfs_runlist_append(&reloc, cur_vcn, (ntfs_lcn_t)scan, 1ULL);
                     }
@@ -782,10 +930,12 @@ static ntfs_err_t relocate_mft_bitmap_crosslinks_inplace(chkdsk_ctx_t *ctx,
                 chkdsk_bitmap_clear(&ctx->vol_bitmap, (uint64_t)(reloc.runs[ri].lcn + (ntfs_lcn_t)k));
             }
         }
-    } else {
-        mark_attr_crosslinks_resolved(ctx, NTFS_MFT_MFT, NTFS_AT_BITMAP);
+    } else if (vacated_cnt > 0) {
+        resolve_vacated_bitmap_crosslinks(ctx, NTFS_MFT_MFT, NTFS_AT_BITMAP,
+                                          vacated_lcns, vacated_cnt, NULL, 0);
     }
 
+    free(vacated_lcns);
     ntfs_runlist_free(&reloc);
     free(cbuf);
     free(frs);
@@ -828,6 +978,10 @@ ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings) {
                                    ntfs_strerror(rerr));
                 ctx->unfixable_errors = true;
                 return rerr;
+            }
+            if (report_findings) {
+                chkdsk_add_finding(ctx, 1, CHKDSK_SEV_ERROR, true, NTFS_MFT_MFT,
+                                   "$MFT bitmap had cross-linked cluster(s); relocated.");
             }
             if (ntfs_attr_open(ctx->vol, NTFS_MFT_MFT, NTFS_AT_BITMAP, NULL, 0, &mft_bm) != NTFS_OK) {
                 ctx->unfixable_errors = true;

@@ -9,6 +9,49 @@ static const uint8_t k_j_utf16le[4]   = {'$', 0, 'J', 0};
 static const uint8_t k_r_utf16le[4]   = {'$', 0, 'R', 0};
 static const uint8_t k_o_utf16le[4]   = {'$', 0, 'O', 0};
 
+static void sync_live_exts_to_mft_bitmap(chkdsk_ctx_t *ctx, ntfs_mft_no_t base_no,
+                                         uint8_t *extra_mft_bm, size_t extra_mft_bm_bytes) {
+    ntfs_attr_handle_t al_h;
+    if (ntfs_attr_open(ctx->vol, base_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h) != NTFS_OK) {
+        return;
+    }
+    if (base_no < ctx->total_mft_records) {
+        ctx->frs_info[base_no].has_attr_list = true;
+    }
+    size_t al_len = (size_t)al_h.data_size;
+    uint8_t *al_buf = (al_len > 0 && al_len <= 16u * 1024u * 1024u)
+                          ? (uint8_t *)malloc(al_len)
+                          : NULL;
+    size_t got = 0;
+    if (al_buf != NULL &&
+        ntfs_attr_pread(&al_h, al_buf, al_len, 0, &got) == NTFS_OK && got == al_len) {
+        size_t pos = 0;
+        while (pos + 26u <= al_len) {
+            uint16_t elen = ntfs_le16(al_buf + pos + 4u);
+            if (elen < 26u || (elen & 7u) != 0 || pos + elen > al_len) {
+                break;
+            }
+            ntfs_mft_no_t eno = NTFS_MFT_NO(ntfs_le64(al_buf + pos + 16u));
+            if (eno != base_no) {
+                if (eno < ctx->mft_bitmap.nbits) {
+                    chkdsk_bitmap_set(&ctx->mft_bitmap, eno);
+                }
+                if (eno < ctx->total_mft_records) {
+                    ctx->frs_info[eno].in_use = true;
+                    ctx->frs_info[eno].is_base = false;
+                    ctx->frs_info[eno].base_frs = base_no;
+                }
+                if (extra_mft_bm != NULL && (eno >> 3) < extra_mft_bm_bytes) {
+                    extra_mft_bm[eno >> 3] |= (uint8_t)(1u << (eno & 7u));
+                }
+            }
+            pos += elen;
+        }
+    }
+    free(al_buf);
+    ntfs_attr_close(&al_h);
+}
+
 static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t mft_no,
                                               uint32_t attr_type, const char *label,
                                               const chkdsk_bitmap_t *ground_truth,
@@ -119,6 +162,9 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
             } else if (bm_attr.data_size < expected_bytes) {
                 if (ntfs_attr_truncate(&bm_attr, expected_bytes) != NTFS_OK) {
                     ready_to_write = false;
+                } else if (mft_no == NTFS_MFT_MFT) {
+                    /* Preserve any extension FRS spilled from $MFT during $MFT:$BITMAP growth */
+                    sync_live_exts_to_mft_bitmap(ctx, NTFS_MFT_MFT, merged_bm, expected_bytes);
                 }
             }
 
@@ -159,8 +205,12 @@ ntfs_err_t chkdsk_sync_bitmaps(chkdsk_ctx_t *ctx, bool report_findings) {
     /* 1. Reconstruct Volume $Bitmap FIRST and init vol->alloc in /F mode so truncated $MFT:$BITMAP can grow */
     (void)verify_and_sync_bitmap_attr(ctx, NTFS_MFT_BITMAP, NTFS_AT_DATA, "Volume $Bitmap",
                                       &ctx->vol_bitmap, &ctx->bad_bitmap, true, report_findings);
-    if (ctx->opts.fix && ctx->vol->alloc == NULL) {
-        (void)ntfs_alloc_init(ctx->vol, ctx->vol->opts.mft_zone_tier, &ctx->vol->alloc);
+    if (ctx->opts.fix) {
+        /* Preserve any extension FRS spilled from $Bitmap during Step 1 growth before syncing $MFT:$BITMAP */
+        sync_live_exts_to_mft_bitmap(ctx, NTFS_MFT_BITMAP, NULL, 0);
+        if (ctx->vol->alloc == NULL) {
+            (void)ntfs_alloc_init(ctx->vol, ctx->vol->opts.mft_zone_tier, &ctx->vol->alloc);
+        }
     }
 
     /* 2. Reconstruct $MFT:$BITMAP */
@@ -387,7 +437,7 @@ static ntfs_err_t find_nonres_extent_by_vcn(const uint8_t *frs, size_t frs_size,
                 continue;
             }
         }
-        if (vcn >= ah.lowest_vcn && (ah.highest_vcn < ah.lowest_vcn || vcn <= ah.highest_vcn)) {
+        if (ah.highest_vcn >= ah.lowest_vcn && vcn >= ah.lowest_vcn && vcn <= ah.highest_vcn) {
             *out_ah = ah;
             *out_aoff = aoff;
             return NTFS_OK;
@@ -539,20 +589,23 @@ ntfs_err_t chkdsk_stage45(chkdsk_ctx_t *ctx) {
 
     uint64_t alloc_cursor = 1ULL;
 
-    for (ntfs_mft_no_t i = 0; i < ctx->total_mft_records; i++) {
-        const chkdsk_frs_info_t *info = &ctx->frs_info[i];
-        if (!info->in_use) {
-            continue;
-        }
-        if (i == NTFS_MFT_BADCLUS || (!info->is_base && info->base_frs == NTFS_MFT_BADCLUS)) {
-            continue;
-        }
-        /* Skip $MFT/$MFTMirr/$Boot in Stage 4 relocation (handled by preflight) */
-        if (i == NTFS_MFT_MFT || i == NTFS_MFT_MFTMIRR || i == NTFS_MFT_BOOT ||
-            (!info->is_base && (info->base_frs == NTFS_MFT_MFT || info->base_frs == NTFS_MFT_BOOT))) {
-            continue;
-        }
+    for (ntfs_mft_no_t i = 0;
+         i < ((ctx->vol->mft_record_count > 0) ? ctx->vol->mft_record_count : ctx->total_mft_records);
+         i++) {
         if (ntfs_mft_read_record(ctx->vol, i, frs) != NTFS_OK) {
+            continue;
+        }
+        ntfs_mft_hdr_t hdr;
+        if (ntfs_mft_parse_hdr(frs, frs_size, &hdr) != NTFS_OK ||
+            (hdr.flags & NTFS_MFT_REC_IN_USE) == 0) {
+            continue;
+        }
+        ntfs_mft_no_t base_no = (hdr.base_mft_record != 0ULL)
+                                    ? NTFS_MFT_NO(hdr.base_mft_record)
+                                    : i;
+        /* Skip $BadClus and $MFT/$MFTMirr/$Boot (plus their extensions) in Stage 4 relocation */
+        if (base_no == NTFS_MFT_BADCLUS || base_no == NTFS_MFT_MFT ||
+            base_no == NTFS_MFT_MFTMIRR || base_no == NTFS_MFT_BOOT) {
             continue;
         }
         ntfs_attr_iter_t it;

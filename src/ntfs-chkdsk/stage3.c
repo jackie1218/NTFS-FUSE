@@ -511,19 +511,6 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
         return err;
     }
 
-    static const uint32_t k_types[3] = {
-        NTFS_AT_INDEX_ROOT, NTFS_AT_INDEX_ALLOCATION, NTFS_AT_BITMAP
-    };
-    for (size_t t = 0; t < 3u; t++) {
-        ntfs_attr_hdr_t ah;
-        size_t aoff = 0;
-        while (ntfs_frs_find_attr(frs, frs_size, k_types[t], idx_name, 4u, &ah, &aoff) == NTFS_OK) {
-            if (ntfs_frs_delete_attr_at(frs, frs_size, aoff) != NTFS_OK) {
-                break;
-            }
-        }
-    }
-
     uint8_t root_val[48];
     memset(root_val, 0, sizeof(root_val));
     ntfs_put_le32(root_val + 0, 0u);
@@ -537,17 +524,68 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
     ntfs_put_le16(root_val + 32 + 8, 16u);
     ntfs_put_le16(root_val + 32 + 12, NTFS_IE_END);
 
-    err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_INDEX_ROOT,
-                                        idx_name, 4u, 0u, root_val, sizeof(root_val));
-    for (int sp = 0; err == NTFS_ERR_NOSPC && sp < 4; sp++) {
-        if (ntfs_mft_spill_to_extension(vol, NTFS_MFT_SECURE, frs) != NTFS_OK) {
+    static const uint32_t k_types[3] = {
+        NTFS_AT_INDEX_ROOT, NTFS_AT_INDEX_ALLOCATION, NTFS_AT_BITMAP
+    };
+
+    /* Pre-spill unmodified $Secure FRS BEFORE deleting old attrs so failure never leaves stripped FRS */
+    size_t need_bytes = NTFS_ALIGN8(24u + 8u + sizeof(root_val));
+    bool have_space = false;
+    for (int sp = 0; sp <= 32; sp++) {
+        ntfs_mft_hdr_t shdr;
+        if (ntfs_mft_parse_hdr(frs, frs_size, &shdr) != NTFS_OK) {
+            err = NTFS_ERR_CORRUPT;
+            break;
+        }
+        size_t free_bytes = (shdr.bytes_allocated >= shdr.bytes_in_use)
+                                ? (size_t)(shdr.bytes_allocated - shdr.bytes_in_use)
+                                : 0u;
+        size_t base_target_bytes = 0u;
+        ntfs_attr_iter_t it;
+        if (ntfs_attr_iter_init(frs, frs_size, &it) == NTFS_OK) {
+            ntfs_attr_hdr_t iah;
+            size_t ioff = 0;
+            while (ntfs_attr_iter_next(&it, &iah, &ioff) == NTFS_OK) {
+                if ((iah.type == NTFS_AT_INDEX_ROOT || iah.type == NTFS_AT_INDEX_ALLOCATION ||
+                     iah.type == NTFS_AT_BITMAP) &&
+                    iah.name_length == 4u &&
+                    ntfs_range_ok(iah.name_offset, 8u, iah.length) &&
+                    memcmp(frs + ioff + iah.name_offset, idx_name, 8u) == 0) {
+                    base_target_bytes += iah.length;
+                }
+            }
+        }
+        if (free_bytes + base_target_bytes >= need_bytes) {
+            have_space = true;
+            break;
+        }
+        if (sp == 32) {
+            err = NTFS_ERR_NOSPC;
+            break;
+        }
+        err = ntfs_mft_spill_to_extension(vol, NTFS_MFT_SECURE, frs);
+        if (err != NTFS_OK) {
             break;
         }
         if (NTFS_MFT_SECURE < ctx->total_mft_records) {
             ctx->frs_info[NTFS_MFT_SECURE].has_attr_list = true;
         }
+    }
+
+    if (have_space) {
+        for (size_t t = 0; t < 3u; t++) {
+            ntfs_attr_hdr_t ah;
+            size_t aoff = 0;
+            while (ntfs_frs_find_attr(frs, frs_size, k_types[t], idx_name, 4u, &ah, &aoff) == NTFS_OK) {
+                if (ntfs_frs_delete_attr_at(frs, frs_size, aoff) != NTFS_OK) {
+                    break;
+                }
+            }
+        }
         err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_INDEX_ROOT,
                                             idx_name, 4u, 0u, root_val, sizeof(root_val));
+    } else if (err == NTFS_OK) {
+        err = NTFS_ERR_NOSPC;
     }
 
     bool has_nonres_al = false;

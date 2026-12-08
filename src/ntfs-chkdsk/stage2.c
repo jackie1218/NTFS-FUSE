@@ -981,7 +981,51 @@ static ntfs_err_t update_frs_fn_and_link(chkdsk_ctx_t *ctx, ntfs_mft_no_t mft_no
         return err;
     }
 
-    /* Delete old $FILE_NAME attributes from base FRS */
+    /* Pre-spill unmodified base FRS BEFORE deleting old $FILE_NAME so failure never leaves stripped FRS */
+    size_t need_bytes = NTFS_ALIGN8(24u + fn_len);
+    bool have_space = false;
+    for (int sp = 0; sp <= 32; sp++) {
+        ntfs_mft_hdr_t shdr;
+        if (ntfs_mft_parse_hdr(frs, frs_size, &shdr) != NTFS_OK) {
+            err = NTFS_ERR_CORRUPT;
+            break;
+        }
+        size_t free_bytes = (shdr.bytes_allocated >= shdr.bytes_in_use)
+                                ? (size_t)(shdr.bytes_allocated - shdr.bytes_in_use)
+                                : 0u;
+        size_t base_fn_bytes = 0u;
+        ntfs_attr_iter_t it;
+        if (ntfs_attr_iter_init(frs, frs_size, &it) == NTFS_OK) {
+            ntfs_attr_hdr_t iah;
+            size_t ioff = 0;
+            while (ntfs_attr_iter_next(&it, &iah, &ioff) == NTFS_OK) {
+                if (iah.type == NTFS_AT_FILE_NAME && iah.name_length == 0u) {
+                    base_fn_bytes += iah.length;
+                }
+            }
+        }
+        if (free_bytes + base_fn_bytes >= need_bytes) {
+            have_space = true;
+            break;
+        }
+        if (sp == 32) {
+            err = NTFS_ERR_NOSPC;
+            break;
+        }
+        err = ntfs_mft_spill_to_extension(vol, mft_no, frs);
+        if (err != NTFS_OK) {
+            break;
+        }
+        if (mft_no < ctx->total_mft_records) {
+            ctx->frs_info[mft_no].has_attr_list = true;
+        }
+    }
+    if (!have_space) {
+        free(frs);
+        return (err != NTFS_OK) ? err : NTFS_ERR_NOSPC;
+    }
+
+    /* Delete old $FILE_NAME attributes from base FRS and insert new $FILE_NAME */
     ntfs_attr_hdr_t ah;
     size_t aoff = 0;
     while (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_FILE_NAME, NULL, 0, &ah, &aoff) == NTFS_OK) {
@@ -990,17 +1034,8 @@ static ntfs_err_t update_frs_fn_and_link(chkdsk_ctx_t *ctx, ntfs_mft_no_t mft_no
         }
     }
 
-    /* Insert new $FILE_NAME, spilling up to 4x on NOSPC */
     err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_FILE_NAME, NULL, 0,
                                         NTFS_RES_ATTR_INDEXED, fn_buf, fn_len);
-    for (int sp = 0; sp < 4 && err == NTFS_ERR_NOSPC; sp++) {
-        if (ntfs_mft_spill_to_extension(vol, mft_no, frs) != NTFS_OK) {
-            break;
-        }
-        ctx->frs_info[mft_no].has_attr_list = true;
-        err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_FILE_NAME, NULL, 0,
-                                            NTFS_RES_ATTR_INDEXED, fn_buf, fn_len);
-    }
 
     bool write_al_via_attr_api = false;
     uint8_t *post_new_al = NULL;

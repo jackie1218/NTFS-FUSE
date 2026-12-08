@@ -257,7 +257,7 @@ static ntfs_err_t find_nonres_attr_for_vcn(const uint8_t *frs, size_t frs_size,
                 continue;
             }
         }
-        if (vcn >= ah.lowest_vcn && (ah.highest_vcn < ah.lowest_vcn || vcn <= ah.highest_vcn)) {
+        if (ah.highest_vcn >= ah.lowest_vcn && vcn >= ah.lowest_vcn && vcn <= ah.highest_vcn) {
             *out_hdr = ah;
             *out_off = aoff;
             return NTFS_OK;
@@ -724,7 +724,9 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
                     }
                     full_attr.compressed_size =
                         ntfs_runlist_physical_clusters(&full_attr.runlist) * (uint64_t)clus_size;
-                    if (ntfs_attr_persist_nonresident(&full_attr) == NTFS_OK) {
+                    ntfs_err_t perr = ntfs_attr_persist_nonresident(&full_attr);
+                    refresh_frs_info_after_spill(ctx, base_no);
+                    if (perr == NTFS_OK) {
                         resolved = true;
                         cl->resolved = true;
                         if (cl->attr_type == NTFS_AT_DATA && cl->attr_name_len == 0 &&
@@ -733,7 +735,6 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
                             ctx->frs_info[base_no].alloc_size = full_attr.allocated_size;
                             ctx->frs_info[base_no].compressed_size = full_attr.compressed_size;
                         }
-                        refresh_frs_info_after_spill(ctx, base_no);
                     }
                 }
                 ntfs_attr_close(&full_attr);

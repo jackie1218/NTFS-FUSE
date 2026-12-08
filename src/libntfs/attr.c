@@ -1527,7 +1527,7 @@ ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr) {
             free(base_frs);
             return err;
         }
-        if (err != NTFS_ERR_NOSPC) {
+        if (err != NTFS_ERR_NOSPC || attr->type == NTFS_AT_ATTRIBUTE_LIST) {
             free(base_frs);
             return err;
         }
@@ -2179,7 +2179,8 @@ static ntfs_err_t promote_resident_to_nonresident(ntfs_attr_handle_t *attr,
 
     err = write_nonresident_extent_in_frs(&tmp, frs, frs_size, aoff, ahdr.instance,
                                           0u, tmp.runlist.count, 0, high_vcn, &csz);
-    if (err == NTFS_ERR_NOSPC && rec_no == attr->base_mft_no) {
+    if (err == NTFS_ERR_NOSPC && rec_no == attr->base_mft_no &&
+        attr->type != NTFS_AT_ATTRIBUTE_LIST) {
         err = ntfs_mft_spill_to_extension(vol, attr->base_mft_no, frs);
         if (err == NTFS_OK) {
             err = locate_resident_attr_record(attr, frs, &rec_no, &ahdr, &aoff);
@@ -2204,6 +2205,55 @@ static ntfs_err_t promote_resident_to_nonresident(ntfs_attr_handle_t *attr,
     ntfs_runlist_free(&attr->runlist);
     *attr = tmp;
     return NTFS_OK;
+}
+
+static ntfs_err_t check_al_runlist_fits_base_frs(const ntfs_attr_handle_t *attr) {
+    ntfs_volume_t *vol = attr->vol;
+    uint32_t frs_size = vol->boot.mft_record_size;
+    uint8_t *frs = (uint8_t *)malloc(frs_size);
+    if (frs == NULL) {
+        return NTFS_ERR_NOMEM;
+    }
+    ntfs_err_t err = ntfs_mft_read_record(vol, attr->base_mft_no, frs);
+    if (err == NTFS_OK) {
+        ntfs_attr_hdr_t ahdr;
+        size_t aoff = 0;
+        err = frs_find_attr_ex(frs, frs_size, &vol->upcase,
+                               NTFS_AT_ATTRIBUTE_LIST, NULL, 0u, &ahdr, &aoff);
+        if (err == NTFS_OK) {
+            uint64_t total_cl = ntfs_runlist_total_clusters(&attr->runlist);
+            ntfs_vcn_t high_vcn = (total_cl == 0u) ? -1 : (ntfs_vcn_t)(total_cl - 1u);
+            err = write_nonresident_extent_in_frs(attr, frs, frs_size, aoff, ahdr.instance,
+                                                  0u, attr->runlist.count, 0, high_vcn, NULL);
+        }
+    }
+    free(frs);
+    return err;
+}
+
+static ntfs_err_t update_nonres_sizes_in_place(ntfs_attr_handle_t *attr) {
+    ntfs_volume_t *vol = attr->vol;
+    uint32_t frs_size = vol->boot.mft_record_size;
+    uint8_t *frs = (uint8_t *)malloc(frs_size);
+    if (frs == NULL) {
+        return NTFS_ERR_NOMEM;
+    }
+
+    ntfs_mft_no_t rec_no = 0;
+    ntfs_attr_hdr_t ahdr;
+    size_t aoff = 0;
+    ntfs_err_t err = locate_resident_attr_record(attr, frs, &rec_no, &ahdr, &aoff);
+    if (err == NTFS_OK) {
+        if (ahdr.non_resident == 0u || ahdr.lowest_vcn != 0 || ahdr.length < 0x40u) {
+            err = NTFS_ERR_CORRUPT;
+        } else {
+            ntfs_put_le64(frs + aoff + 0x30, attr->data_size);
+            ntfs_put_le64(frs + aoff + 0x38, attr->initialized_size);
+            err = ntfs_mft_write_record(vol, rec_no, frs);
+        }
+    }
+    free(frs);
+    return err;
 }
 
 /* ==========================================================================
@@ -2370,6 +2420,18 @@ ntfs_err_t ntfs_attr_pwrite(ntfs_attr_handle_t *attr, const void *buf, size_t le
         }
         ntfs_runlist_free(&added);
         attr->allocated_size = needed_clusters * (uint64_t)bpc;
+
+        /*
+         * For non-resident $ATTRIBUTE_LIST, verify the expanded mapping pairs fit
+         * in base_frs BEFORE overwriting cluster 0 so an ENOSPC never leaves
+         * existing $ATTRIBUTE_LIST clusters partially overwritten.
+         */
+        if (attr->type == NTFS_AT_ATTRIBUTE_LIST) {
+            err = check_al_runlist_fits_base_frs(attr);
+            if (err != NTFS_OK) {
+                goto pwrite_rollback;
+            }
+        }
     }
 
     /* Zero-fill VDL gap [initialized_size, offset) on disk before advancing VDL */
@@ -2475,9 +2537,18 @@ ntfs_err_t ntfs_attr_pwrite(ntfs_attr_handle_t *attr, const void *buf, size_t le
         attr->data_size = end_off;
     }
 
-    err = ntfs_attr_persist_nonresident(attr);
-    if (err != NTFS_OK) {
-        goto pwrite_rollback;
+    if (newly_alloc.count == 0u && attr->allocated_size == saved_alloc) {
+        if (attr->data_size != saved_data || attr->initialized_size != saved_init) {
+            err = update_nonres_sizes_in_place(attr);
+            if (err != NTFS_OK) {
+                goto pwrite_rollback;
+            }
+        }
+    } else {
+        err = ntfs_attr_persist_nonresident(attr);
+        if (err != NTFS_OK) {
+            goto pwrite_rollback;
+        }
     }
 
     ntfs_runlist_free(&newly_alloc);

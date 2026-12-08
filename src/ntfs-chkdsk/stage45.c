@@ -80,6 +80,11 @@ static ntfs_err_t verify_and_sync_bitmap_attr(chkdsk_ctx_t *ctx, ntfs_mft_no_t m
             }
         }
         if (report_findings) {
+            if (bm_attr.data_size < expected_bytes) {
+                chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, fixed, mft_no,
+                                   "%s bitmap was truncated (%llu < %zu bytes).",
+                                   label, (unsigned long long)bm_attr.data_size, expected_bytes);
+            }
             if (false_free > 0) {
                 chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, fixed, mft_no,
                                    "%s bitmap had %llu allocated bit(s) marked free.",
@@ -530,12 +535,14 @@ ntfs_err_t chkdsk_stage45(chkdsk_ctx_t *ctx) {
                                         memcmp(cbuf, vbuf, clus_sz) == 0) {
                                         if (replace_single_cluster_in_frs(ctx, i, ah.type, aname,
                                                                           ah.name_length, vcn, new_lcn) == NTFS_OK) {
+                                            /* FRS now references new_lcn: ALWAYS flush vol_bitmap & stop retrying */
+                                            bitmap_dirty = true;
                                             if (ntfs_badclus_mark(ctx->vol, lcn, 1ULL) == NTFS_OK) {
                                                 chkdsk_bitmap_set(&ctx->bad_bitmap, (uint64_t)lcn);
                                                 chkdsk_bitmap_clear(&ctx->vol_bitmap, (uint64_t)lcn);
-                                                bitmap_dirty = true;
                                                 fixed = true;
                                             }
+                                            break;
                                         } else {
                                             chkdsk_bitmap_clear(&ctx->vol_bitmap, (uint64_t)new_lcn);
                                             break;

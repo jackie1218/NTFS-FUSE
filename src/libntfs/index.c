@@ -1149,16 +1149,16 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
         return err;
     }
 
-    /* Check space for both $INDEX_ALLOCATION and 8-byte $BITMAP; spill if needed */
+    /* Check space for $INDEX_ALLOCATION + 8-byte $BITMAP + AL entries; spill multiple times if needed */
     size_t bm_attr_len = NTFS_ALIGN8(NTFS_ALIGN8(24u + name_bytes) + 8u);
-    if ((size_t)mhdr.bytes_in_use + attr_len + bm_attr_len > (size_t)mhdr.bytes_allocated) {
+    size_t al_reserve  = 2u * NTFS_ALIGN8(26u + name_bytes);
+    for (int sp = 0; sp < 8; ++sp) {
+        if ((size_t)mhdr.bytes_in_use + attr_len + bm_attr_len + al_reserve <= (size_t)mhdr.bytes_allocated) {
+            break;
+        }
         err = ntfs_mft_spill_to_extension(ctx->vol, ctx->mft_no, ctx->frs);
         if (err != NTFS_OK) {
-            free(ia_rec);
-            free(mp_buf);
-            (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
-            ntfs_runlist_free(&rl);
-            return err;
+            break;
         }
         err = ntfs_mft_parse_hdr(ctx->frs, ctx->frs_size, &mhdr);
         if (err != NTFS_OK) {
@@ -1246,28 +1246,61 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx) {
         return err;
     }
 
-    /* If directory has $ATTRIBUTE_LIST (e.g. after spill), register $INDEX_ALLOCATION & $BITMAP */
+    /* If directory has $ATTRIBUTE_LIST (e.g. after spill), register $INDEX_ALLOCATION & $BITMAP.
+     * When $ATTRIBUTE_LIST is non-resident, commit base FRS first so ntfs_attr_pwrite on the
+     * non-resident $ATTRIBUTE_LIST is not overwritten by a stale in-memory ctx->frs write. */
+    ntfs_attr_hdr_t al_chk;
+    size_t al_chk_off = 0;
+    bool al_is_nr = (ntfs_frs_find_attr(ctx->frs, ctx->frs_size, NTFS_AT_ATTRIBUTE_LIST,
+                                        NULL, 0, &al_chk, &al_chk_off) == NTFS_OK &&
+                     al_chk.non_resident != 0u);
+
     ntfs_mft_ref_t base_ref = NTFS_MAKE_MFT_REF(ctx->mft_no, mhdr.sequence_number);
-    err = idx_al_register_attr(ctx, ctx->frs, NTFS_AT_INDEX_ALLOCATION, inst, base_ref);
-    if (err == NTFS_OK) {
+    uint16_t bm_inst = 0;
+    bool has_bm_inst = false;
+    {
         ntfs_attr_hdr_t bm_hdr;
         size_t bm_off = 0;
         if (ntfs_frs_find_attr(ctx->frs, ctx->frs_size, NTFS_AT_BITMAP,
                                ctx->idx_name, ctx->idx_name_len, &bm_hdr, &bm_off) == NTFS_OK) {
-            err = idx_al_register_attr(ctx, ctx->frs, NTFS_AT_BITMAP, bm_hdr.instance, base_ref);
+            bm_inst = bm_hdr.instance;
+            has_bm_inst = true;
         }
     }
-    if (err != NTFS_OK) {
-        (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
-        ntfs_runlist_free(&rl);
-        return err;
-    }
 
-    err = ntfs_mft_write_record(ctx->vol, ctx->mft_no, ctx->frs);
-    if (err != NTFS_OK) {
-        (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
-        ntfs_runlist_free(&rl);
-        return err;
+    if (al_is_nr) {
+        err = ntfs_mft_write_record(ctx->vol, ctx->mft_no, ctx->frs);
+        if (err == NTFS_OK) {
+            err = idx_al_register_attr(ctx, ctx->frs, NTFS_AT_INDEX_ALLOCATION, inst, base_ref);
+        }
+        if (err == NTFS_OK && has_bm_inst) {
+            err = idx_al_register_attr(ctx, ctx->frs, NTFS_AT_BITMAP, bm_inst, base_ref);
+        }
+        if (err == NTFS_OK) {
+            err = ntfs_mft_read_record(ctx->vol, ctx->mft_no, ctx->frs);
+        }
+        if (err != NTFS_OK) {
+            (void)idx_strip_alloc_bitmap_across_al(ctx);
+            (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+            ntfs_runlist_free(&rl);
+            return err;
+        }
+    } else {
+        err = idx_al_register_attr(ctx, ctx->frs, NTFS_AT_INDEX_ALLOCATION, inst, base_ref);
+        if (err == NTFS_OK && has_bm_inst) {
+            err = idx_al_register_attr(ctx, ctx->frs, NTFS_AT_BITMAP, bm_inst, base_ref);
+        }
+        if (err != NTFS_OK) {
+            (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+            ntfs_runlist_free(&rl);
+            return err;
+        }
+        err = ntfs_mft_write_record(ctx->vol, ctx->mft_no, ctx->frs);
+        if (err != NTFS_OK) {
+            (void)ntfs_free_clusters(ctx->vol->alloc, &rl);
+            ntfs_runlist_free(&rl);
+            return err;
+        }
     }
     ntfs_runlist_free(&rl);
 
@@ -1876,6 +1909,15 @@ static ntfs_err_t idx_insert_at_level(idx_ctx_t *ctx,
             ntfs_put_sle64(new_root_buf + 32u + 0x10, 0);
 
             ntfs_err_t err = idx_write_root_value(ctx, new_root_buf, sizeof(new_root_buf));
+            if (err == NTFS_ERR_NOSPC && ctx->root_mft_no == ctx->mft_no) {
+                /* Base FRS was stuffed with ADS/EAs so even 56B LARGE root needed +8B: spill and retry */
+                for (int sp = 0; sp < 4 && err == NTFS_ERR_NOSPC; ++sp) {
+                    if (ntfs_mft_spill_to_extension(ctx->vol, ctx->mft_no, ctx->frs) != NTFS_OK) {
+                        break;
+                    }
+                    err = idx_write_root_value(ctx, new_root_buf, sizeof(new_root_buf));
+                }
+            }
             if (err != NTFS_OK) {
                 free(orig_root);
                 free(blk);
@@ -2270,69 +2312,100 @@ static ntfs_err_t idx_reclaim_empty_block(idx_ctx_t *ctx,
     size_t first_off = parent.hdr_off + parent.hdr.entries_offset;
 
     /*
-     * Case 1: Parent has ONLY END(NODE -> empty_vcn) -> free empty_vcn and collapse/reclaim parent.
+     * Case 1: Parent has ONLY END(NODE -> empty_vcn).
+     * Never free empty_vcn before detaching parent, and never turn a non-root internal node
+     * into a leaf when siblings remain internal (preserves uniform B+ tree depth).
      */
     if (pe_off == first_off && (pe.flags & NTFS_IE_END) != 0u) {
-        err = idx_free_block(ctx, empty_vcn);
-        if (err != NTFS_OK) {
-            idx_node_free(&parent);
-            return err;
-        }
-        /* Shrink END from 24B to 16B (clear NTFS_IE_NODE) */
-        ntfs_put_le16(parent.buf + pe_off + 0x08, 16u);
-        ntfs_put_le16(parent.buf + pe_off + 0x0C, NTFS_IE_END);
-        parent.hdr.index_length -= 8u;
-
+        /* Check if entire ancestor spine up to root is single-entry [END -> child] */
+        bool all_spine_empty = true;
         if (!parent.is_root) {
-            ntfs_vcn_t pvcn = parent.vcn;
-            idx_node_free(&parent);
-            return idx_reclaim_empty_block(ctx, path, level - 1u, pvcn);
-        }
-
-        /* Demote empty root back to NTFS_INDEX_SMALL */
-        ntfs_runlist_t ia_rl, bm_rl;
-        ntfs_runlist_init(&ia_rl);
-        ntfs_runlist_init(&bm_rl);
-        bool free_ia = false;
-        bool free_bm = false;
-
-        if (ctx->has_alloc && ctx->alloc_attr.non_resident) {
-            (void)ntfs_runlist_merge(&ia_rl, &ctx->alloc_attr.runlist);
-            free_ia = true;
-        }
-        if (ctx->has_bitmap && ctx->bitmap_attr.non_resident) {
-            (void)ntfs_runlist_merge(&bm_rl, &ctx->bitmap_attr.runlist);
-            free_bm = true;
-        }
-
-        parent.hdr.flags = NTFS_INDEX_SMALL;
-        err = idx_save_node(ctx, &parent);
-        idx_node_free(&parent);
-        if (err == NTFS_OK) {
-            err = idx_strip_alloc_bitmap_across_al(ctx);
-            if (err == NTFS_OK) {
-                if (ctx->has_alloc) {
-                    ntfs_attr_close(&ctx->alloc_attr);
-                    ctx->has_alloc = false;
+            for (size_t k = level - 1u; k > 0u; --k) {
+                idx_node_t anc;
+                ntfs_err_t aerr = path[k - 1u].is_root
+                                      ? idx_load_root_node(ctx, &anc)
+                                      : idx_load_block_node(ctx, path[k - 1u].vcn, &anc);
+                if (aerr != NTFS_OK) {
+                    all_spine_empty = false;
+                    break;
                 }
-                if (ctx->has_bitmap) {
-                    ntfs_attr_close(&ctx->bitmap_attr);
-                    ctx->has_bitmap = false;
-                }
-                if (free_ia && ctx->vol->alloc) {
-                    (void)ntfs_free_clusters(ctx->vol->alloc, &ia_rl);
-                }
-                if (free_bm && ctx->vol->alloc) {
-                    (void)ntfs_free_clusters(ctx->vol->alloc, &bm_rl);
-                }
-                if (ctx->is_i30 && ctx->vol->indx_cache) {
-                    ntfs_indx_cache_invalidate_dir(ctx->vol->indx_cache, ctx->mft_no);
+                size_t a_first = anc.hdr_off + anc.hdr.entries_offset;
+                size_t a_end   = anc.hdr_off + anc.hdr.index_length;
+                ntfs_index_entry_t ae;
+                bool only_end = (path[k - 1u].entry_off == a_first &&
+                                 ntfs_index_entry_parse(anc.buf + a_first, a_end - a_first, &ae) == NTFS_OK &&
+                                 (ae.flags & NTFS_IE_END) != 0u &&
+                                 (ae.flags & NTFS_IE_NODE) != 0u);
+                idx_node_free(&anc);
+                if (!only_end) {
+                    all_spine_empty = false;
+                    break;
                 }
             }
         }
-        ntfs_runlist_free(&ia_rl);
-        ntfs_runlist_free(&bm_rl);
-        return err;
+
+        if (all_spine_empty) {
+            /* Entire B+ tree is empty: demote root to NTFS_INDEX_SMALL FIRST, then strip alloc/bitmap */
+            idx_node_t root_n;
+            if (parent.is_root) {
+                root_n = parent;
+            } else {
+                idx_node_free(&parent);
+                err = idx_load_root_node(ctx, &root_n);
+                if (err != NTFS_OK) {
+                    return err;
+                }
+            }
+            size_t r_first = root_n.hdr_off + root_n.hdr.entries_offset;
+            ntfs_put_le16(root_n.buf + r_first + 0x08, 16u);
+            ntfs_put_le16(root_n.buf + r_first + 0x0C, NTFS_IE_END);
+            root_n.hdr.index_length = root_n.hdr.entries_offset + 16u;
+            root_n.hdr.flags        = NTFS_INDEX_SMALL;
+
+            ntfs_runlist_t ia_rl, bm_rl;
+            ntfs_runlist_init(&ia_rl);
+            ntfs_runlist_init(&bm_rl);
+            bool free_ia = false;
+            bool free_bm = false;
+
+            if (ctx->has_alloc && ctx->alloc_attr.non_resident) {
+                (void)ntfs_runlist_merge(&ia_rl, &ctx->alloc_attr.runlist);
+                free_ia = true;
+            }
+            if (ctx->has_bitmap && ctx->bitmap_attr.non_resident) {
+                (void)ntfs_runlist_merge(&bm_rl, &ctx->bitmap_attr.runlist);
+                free_bm = true;
+            }
+
+            err = idx_save_node(ctx, &root_n);
+            idx_node_free(&root_n);
+            if (err == NTFS_OK) {
+                err = idx_strip_alloc_bitmap_across_al(ctx);
+                if (err == NTFS_OK) {
+                    if (ctx->has_alloc) {
+                        ntfs_attr_close(&ctx->alloc_attr);
+                        ctx->has_alloc = false;
+                    }
+                    if (ctx->has_bitmap) {
+                        ntfs_attr_close(&ctx->bitmap_attr);
+                        ctx->has_bitmap = false;
+                    }
+                    if (free_ia && ctx->vol->alloc) {
+                        (void)ntfs_free_clusters(ctx->vol->alloc, &ia_rl);
+                    }
+                    if (free_bm && ctx->vol->alloc) {
+                        (void)ntfs_free_clusters(ctx->vol->alloc, &bm_rl);
+                    }
+                    if (ctx->is_i30 && ctx->vol->indx_cache) {
+                        ntfs_indx_cache_invalidate_dir(ctx->vol->indx_cache, ctx->mft_no);
+                    }
+                }
+            }
+            ntfs_runlist_free(&ia_rl);
+            ntfs_runlist_free(&bm_rl);
+            return err;
+        }
+        /* Non-empty ancestor exists: fall through to leaf [END] fallback to preserve uniform depth */
     }
 
     /*
@@ -2392,7 +2465,7 @@ static ntfs_err_t idx_reclaim_empty_block(idx_ctx_t *ctx,
                             /* Remove prev_e from parent and redirect END -> sib_vcn */
                             memmove(parent.buf + prev_off, parent.buf + pe_off, p_end - pe_off);
                             parent.hdr.index_length -= prev_e.length;
-                            ntfs_put_sle64(parent.buf + prev_off + 0x10, sib_vcn);
+                            ntfs_put_sle64(parent.buf + prev_off + pe.length - 8u, sib_vcn);
                             err = idx_save_node(ctx, &parent);
                             idx_node_free(&parent);
                             if (err == NTFS_OK) {
@@ -2578,7 +2651,7 @@ static ntfs_err_t idx_delete_generic(idx_ctx_t *ctx, const void *key, size_t key
                 pos += e.length;
             }
             if (!has_key) {
-                /* Empty [END] leaf block in ent.subnode_vcn: free it and remove ent cleanly */
+                /* Empty [END] leaf block in ent.subnode_vcn */
                 ntfs_vcn_t empty_vcn = leaf.vcn;
                 idx_node_free(&leaf);
                 if (sdepth == depth) {
@@ -2592,8 +2665,99 @@ static ntfs_err_t idx_delete_generic(idx_ctx_t *ctx, const void *key, size_t key
                     }
                     return err;
                 }
+                /* Multi-level empty leaf: backtrack up sub_path for any ancestor's last non-END key */
+                for (size_t k = sdepth; k > depth; --k) {
+                    idx_node_t anc;
+                    if (idx_load_block_node(ctx, sub_path[k - 1u].vcn, &anc) != NTFS_OK) {
+                        break;
+                    }
+                    size_t a_pos      = anc.hdr_off + anc.hdr.entries_offset;
+                    size_t a_end      = anc.hdr_off + anc.hdr.index_length;
+                    size_t a_last_off = 0;
+                    bool   a_has_key  = false;
+                    ntfs_index_entry_t a_last_e;
+                    memset(&a_last_e, 0, sizeof(a_last_e));
+                    while (a_pos < a_end) {
+                        ntfs_index_entry_t tmp;
+                        if (ntfs_index_entry_parse(anc.buf + a_pos, a_end - a_pos, &tmp) != NTFS_OK) {
+                            a_has_key = false;
+                            break;
+                        }
+                        if ((tmp.flags & NTFS_IE_END) != 0u) {
+                            break;
+                        }
+                        a_last_off = a_pos;
+                        a_last_e   = tmp;
+                        a_has_key  = true;
+                        a_pos += tmp.length;
+                    }
+                    if (a_has_key) {
+                        /* Promote a_last_e into node FIRST (safe on ENOSPC/split-on-delete) */
+                        bool a_had_node = (a_last_e.flags & NTFS_IE_NODE) != 0u;
+                        size_t repl_len = a_had_node ? (size_t)a_last_e.length
+                                                     : ((size_t)a_last_e.length + 8u);
+                        uint8_t *repl = (uint8_t *)calloc(1u, repl_len);
+                        if (!repl) {
+                            idx_node_free(&anc);
+                            idx_node_free(&node);
+                            return NTFS_ERR_NOMEM;
+                        }
+                        memcpy(repl, anc.buf + a_last_off, a_last_e.length);
+                        ntfs_put_le16(repl + 0x08, (uint16_t)repl_len);
+                        ntfs_put_le16(repl + 0x0C, NTFS_IE_NODE);
+                        ntfs_put_sle64(repl + repl_len - 8u, ent.subnode_vcn);
+
+                        size_t after_e = ent_off + ent.length;
+                        memmove(node.buf + ent_off, node.buf + after_e, n_end - after_e);
+                        node.hdr.index_length -= ent.length;
+                        err = idx_insert_at_level(ctx, path, depth - 1u, &node,
+                                                  ent_off, repl, repl_len);
+                        free(repl);
+                        idx_node_free(&node);
+                        if (err != NTFS_OK) {
+                            idx_node_free(&anc);
+                            return err;
+                        }
+
+                        /* Now remove a_last_e from anc, redirecting anc's END|NODE -> a_last_e.subnode_vcn */
+                        size_t a_after = a_last_off + a_last_e.length;
+                        memmove(anc.buf + a_last_off, anc.buf + a_after, a_end - a_after);
+                        anc.hdr.index_length -= a_last_e.length;
+                        if (a_had_node) {
+                            ntfs_index_entry_t end_e;
+                            if (ntfs_index_entry_parse(anc.buf + a_last_off,
+                                                       anc.hdr_off + anc.hdr.index_length - a_last_off,
+                                                       &end_e) == NTFS_OK &&
+                                (end_e.flags & NTFS_IE_NODE) != 0u) {
+                                ntfs_put_sle64(anc.buf + a_last_off + end_e.length - 8u,
+                                               a_last_e.subnode_vcn);
+                            }
+                        }
+                        err = idx_save_node(ctx, &anc);
+                        idx_node_free(&anc);
+                        if (err == NTFS_OK) {
+                            (void)idx_free_block(ctx, empty_vcn);
+                            for (size_t d = k; d < sdepth; ++d) {
+                                (void)idx_free_block(ctx, sub_path[d].vcn);
+                            }
+                        }
+                        return err;
+                    }
+                    idx_node_free(&anc);
+                }
+                /* Entire left subtree ent.subnode_vcn is an empty spine: delete ent & free spine */
+                size_t after_e = ent_off + ent.length;
+                memmove(node.buf + ent_off, node.buf + after_e, n_end - after_e);
+                node.hdr.index_length -= ent.length;
+                err = idx_save_node(ctx, &node);
                 idx_node_free(&node);
-                return NTFS_ERR_CORRUPT;
+                if (err == NTFS_OK) {
+                    (void)idx_free_block(ctx, empty_vcn);
+                    for (size_t d = depth; d < sdepth; ++d) {
+                        (void)idx_free_block(ctx, sub_path[d].vcn);
+                    }
+                }
+                return err;
             }
             /* Found last non-END entry at last_off in leaf: this IS the true in-order predecessor */
             ntfs_index_entry_t pred;
@@ -2619,12 +2783,25 @@ static ntfs_err_t idx_delete_generic(idx_ctx_t *ctx, const void *key, size_t key
             ntfs_put_le16(repl + 0x0C, NTFS_IE_NODE);
             ntfs_put_sle64(repl + repl_len - 8u, ent.subnode_vcn);
 
-            /* Remove pred from leaf; if pred had a child subtree, transfer it to leaf's END entry */
+            /* Update node FIRST via idx_insert_at_level so ENOSPC on split-on-delete never loses pred */
+            size_t max_len  = idx_node_max_index_length(ctx, &node);
+            bool will_split = ((size_t)node.hdr.index_length - ent.length + repl_len > max_len);
+            size_t after_e  = ent_off + ent.length;
+            memmove(node.buf + ent_off, node.buf + after_e, n_end - after_e);
+            node.hdr.index_length -= ent.length;
+            err = idx_insert_at_level(ctx, path, depth - 1u, &node, ent_off, repl, repl_len);
+            free(repl);
+            idx_node_free(&node);
+            if (err != NTFS_OK) {
+                idx_node_free(&leaf);
+                return err;
+            }
+
+            /* Now remove pred from leaf; if pred had a child subtree, transfer it to leaf's END entry */
             size_t after_p = last_off + pred.length;
             memmove(leaf.buf + last_off, leaf.buf + after_p, lend - after_p);
             leaf.hdr.index_length -= pred.length;
             if (pred_had_node) {
-                /* END entry is now at last_off (16B -> 24B with NTFS_IE_NODE -> pred_child_vcn) */
                 uint8_t *end_p = leaf.buf + last_off;
                 memset(end_p, 0, 24u);
                 ntfs_put_le16(end_p + 0x08, 24u);
@@ -2641,56 +2818,11 @@ static ntfs_err_t idx_delete_generic(idx_ctx_t *ctx, const void *key, size_t key
                                    &lf_e) == NTFS_OK &&
                                (lf_e.flags & NTFS_IE_END) != 0u &&
                                (lf_e.flags & NTFS_IE_NODE) == 0u);
-            if (leaf_empty) {
-                idx_node_free(&leaf);
+            err = idx_save_node(ctx, &leaf);
+            idx_node_free(&leaf);
+            if (err == NTFS_OK && leaf_empty && !will_split) {
                 err = idx_reclaim_empty_block(ctx, sub_path, sdepth, leaf_vcn);
-                if (err != NTFS_OK) {
-                    free(repl);
-                    idx_node_free(&node);
-                    return err;
-                }
-            } else {
-                err = idx_save_node(ctx, &leaf);
-                idx_node_free(&leaf);
-                if (err != NTFS_OK) {
-                    free(repl);
-                    idx_node_free(&node);
-                    return err;
-                }
             }
-
-            /* Reload node (in case reclaim modified it) and replace ent with repl */
-            bool was_root = node.is_root;
-            ntfs_vcn_t nvcn = node.vcn;
-            idx_node_free(&node);
-            err = was_root ? idx_load_root_node(ctx, &node)
-                           : idx_load_block_node(ctx, nvcn, &node);
-            if (err != NTFS_OK) {
-                free(repl);
-                return err;
-            }
-            n_end = node.hdr_off + node.hdr.index_length;
-            err = ntfs_index_entry_parse(node.buf + ent_off, n_end - ent_off, &ent);
-            if (err != NTFS_OK) {
-                free(repl);
-                idx_node_free(&node);
-                return err;
-            }
-            /* If recursive empty-block reclaim cleared ent's NODE flag, strip NODE from repl */
-            if ((ent.flags & NTFS_IE_NODE) == 0u) {
-                repl_len -= 8u;
-                ntfs_put_le16(repl + 0x08, (uint16_t)repl_len);
-                ntfs_put_le16(repl + 0x0C, 0u);
-            } else {
-                ntfs_put_sle64(repl + repl_len - 8u, ent.subnode_vcn);
-            }
-            /* Remove old ent, then insert repl via idx_insert_at_level (handles split-on-delete!) */
-            size_t after_e = ent_off + ent.length;
-            memmove(node.buf + ent_off, node.buf + after_e, n_end - after_e);
-            node.hdr.index_length -= ent.length;
-            err = idx_insert_at_level(ctx, path, depth - 1u, &node, ent_off, repl, repl_len);
-            free(repl);
-            idx_node_free(&node);
             return err;
 
         pred_next:
@@ -2766,34 +2898,59 @@ static ntfs_err_t idx_delete_generic(idx_ctx_t *ctx, const void *key, size_t key
                 ntfs_index_entry_t ae;
                 if (ntfs_index_entry_parse(anc.buf + a_first, a_end - a_first, &ae) == NTFS_OK &&
                     (ae.flags & NTFS_IE_END) == 0u) {
-                    /* Promote ae as successor, remove ae from anc, and free empty_vcn */
+                    /* Promote ae into node FIRST so ENOSPC on split-on-delete never loses ae */
                     size_t repl_len = (size_t)ae.length;
                     uint8_t *repl = (uint8_t *)calloc(1u, repl_len);
-                    if (repl) {
-                        memcpy(repl, anc.buf + a_first, repl_len);
-                        ntfs_put_sle64(repl + repl_len - 8u, ent.subnode_vcn);
-                        memmove(anc.buf + a_first, anc.buf + a_first + ae.length,
-                                a_end - (a_first + ae.length));
-                        anc.hdr.index_length -= ae.length;
-                        err = idx_save_node(ctx, &anc);
+                    if (!repl) {
                         idx_node_free(&anc);
-                        if (err == NTFS_OK) {
-                            (void)idx_free_block(ctx, empty_vcn);
-                            size_t after_e = ent_off + ent.length;
-                            memmove(node.buf + ent_off, node.buf + after_e, n_end - after_e);
-                            node.hdr.index_length -= ent.length;
-                            err = idx_insert_at_level(ctx, path, depth - 1u, &node,
-                                                      ent_off, repl, repl_len);
-                        }
-                        free(repl);
                         idx_node_free(&node);
+                        return NTFS_ERR_NOMEM;
+                    }
+                    memcpy(repl, anc.buf + a_first, repl_len);
+                    ntfs_put_sle64(repl + repl_len - 8u, ent.subnode_vcn);
+
+                    size_t after_e = ent_off + ent.length;
+                    memmove(node.buf + ent_off, node.buf + after_e, n_end - after_e);
+                    node.hdr.index_length -= ent.length;
+                    err = idx_insert_at_level(ctx, path, depth - 1u, &node,
+                                              ent_off, repl, repl_len);
+                    free(repl);
+                    idx_node_free(&node);
+                    if (err != NTFS_OK) {
+                        idx_node_free(&anc);
                         return err;
                     }
+
+                    /* Now remove ae from anc, save anc, and free empty_vcn + detached empty spine */
+                    memmove(anc.buf + a_first, anc.buf + a_first + ae.length,
+                            a_end - (a_first + ae.length));
+                    anc.hdr.index_length -= ae.length;
+                    err = idx_save_node(ctx, &anc);
+                    idx_node_free(&anc);
+                    if (err == NTFS_OK) {
+                        (void)idx_free_block(ctx, empty_vcn);
+                        for (size_t d = k; d < sdepth; ++d) {
+                            (void)idx_free_block(ctx, sub_path[d].vcn);
+                        }
+                    }
+                    return err;
                 }
                 idx_node_free(&anc);
             }
+            /* Entire right subtree next_ent.subnode_vcn is an empty spine: redirect & free spine */
+            ntfs_put_sle64(node.buf + next_off + next_ent.length - 8u, ent.subnode_vcn);
+            size_t after_e = ent_off + ent.length;
+            memmove(node.buf + ent_off, node.buf + after_e, n_end - after_e);
+            node.hdr.index_length -= ent.length;
+            err = idx_save_node(ctx, &node);
             idx_node_free(&node);
-            return NTFS_ERR_CORRUPT;
+            if (err == NTFS_OK) {
+                (void)idx_free_block(ctx, empty_vcn);
+                for (size_t d = depth; d < sdepth; ++d) {
+                    (void)idx_free_block(ctx, sub_path[d].vcn);
+                }
+            }
+            return err;
         }
 
         /* Found successor S at first_off in leaf */
@@ -2809,7 +2966,24 @@ static ntfs_err_t idx_delete_generic(idx_ctx_t *ctx, const void *key, size_t key
         ntfs_put_le16(repl + 0x0C, NTFS_IE_NODE);
         ntfs_put_sle64(repl + repl_len - 8u, ent.subnode_vcn);
 
-        /* Delete S from leaf */
+        /* Check whether replacing ent with repl fits in node without splitting */
+        size_t max_len = idx_node_max_index_length(ctx, &node);
+        bool will_split = ((size_t)node.hdr.index_length - ent.length + repl_len > max_len);
+
+        /* Update node FIRST via idx_insert_at_level so ENOSPC on split-on-delete never loses S */
+        size_t after_e = ent_off + ent.length;
+        memmove(node.buf + ent_off, node.buf + after_e, n_end - after_e);
+        node.hdr.index_length -= ent.length;
+
+        err = idx_insert_at_level(ctx, path, depth - 1u, &node, ent_off, repl, repl_len);
+        free(repl);
+        idx_node_free(&node);
+        if (err != NTFS_OK) {
+            idx_node_free(&leaf);
+            return err;
+        }
+
+        /* Now safely delete S from leaf and save leaf */
         size_t after_s = first_off + first_e.length;
         memmove(leaf.buf + first_off, leaf.buf + after_s, lend - after_s);
         leaf.hdr.index_length -= first_e.length;
@@ -2822,33 +2996,9 @@ static ntfs_err_t idx_delete_generic(idx_ctx_t *ctx, const void *key, size_t key
                            (check_e.flags & NTFS_IE_END) != 0u &&
                            (check_e.flags & NTFS_IE_NODE) == 0u);
 
-        /* Save leaf (as [END] if empty) BEFORE modifying node so reclaim cannot touch ent prematurely */
         err = idx_save_node(ctx, &leaf);
         idx_node_free(&leaf);
-        if (err != NTFS_OK) {
-            free(repl);
-            idx_node_free(&node);
-            return err;
-        }
-
-        /* Check whether replacing ent with repl fits in node without splitting */
-        size_t max_len = idx_node_max_index_length(ctx, &node);
-        bool will_split = ((size_t)node.hdr.index_length - ent.length + repl_len > max_len);
-
-        /* Remove old ent and insert repl (handles split-during-delete automatically!) */
-        size_t after_e = ent_off + ent.length;
-        memmove(node.buf + ent_off, node.buf + after_e, n_end - after_e);
-        node.hdr.index_length -= ent.length;
-
-        err = idx_insert_at_level(ctx, path, depth - 1u, &node, ent_off, repl, repl_len);
-        free(repl);
-        idx_node_free(&node);
-        if (err != NTFS_OK) {
-            return err;
-        }
-
-        /* Now that ent has been replaced by repl, safely reclaim empty leaf */
-        if (leaf_empty && !will_split) {
+        if (err == NTFS_OK && leaf_empty && !will_split) {
             sub_path[depth - 1u].entry_off = ent_off + repl_len;
             err = idx_reclaim_empty_block(ctx, sub_path, sdepth, leaf_vcn);
         }
@@ -3372,28 +3522,60 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                                         NTFS_IDX_NAME_I30, 4u, 0u,
                                         empty_root, sizeof(empty_root));
     if (err == NTFS_ERR_NOSPC) {
-        /* Base FRS is full with other attrs (e.g. $EA/$DATA): spill one non-$I30 attr and retry */
-        err = ntfs_mft_spill_to_extension(vol, dir_mft_no, frs);
-        if (err == NTFS_OK) {
+        /* Base FRS is full with other attrs (e.g. $EA/$DATA): spill non-$I30 attrs and retry */
+        bool spilled = false;
+        for (int sp = 0; sp < 4 && err == NTFS_ERR_NOSPC; ++sp) {
+            ntfs_err_t serr = ntfs_mft_spill_to_extension(vol, dir_mft_no, frs);
+            if (serr != NTFS_OK) {
+                err = serr;
+                break;
+            }
+            spilled = true;
             err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_INDEX_ROOT,
                                                 NTFS_IDX_NAME_I30, 4u, 0u,
                                                 empty_root, sizeof(empty_root));
-            /* Refresh AL metadata if spill just created/updated $ATTRIBUTE_LIST */
-            if (err == NTFS_OK && !has_al &&
-                ntfs_frs_find_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0,
-                                   &al_hdr, &al_off) == NTFS_OK) {
-                has_al = true;
-                al_nr  = (al_hdr.non_resident != 0u);
-                if (!al_nr) {
-                    size_t voff = al_off + al_hdr.value_offset;
-                    if (ntfs_range_ok(voff, al_hdr.value_length, frs_size)) {
-                        free(al_buf);
-                        al_buf = (uint8_t *)malloc(al_hdr.value_length);
-                        if (al_buf) {
-                            memcpy(al_buf, frs + voff, al_hdr.value_length);
-                            al_len = al_hdr.value_length;
-                        }
+        }
+        /* Always refresh AL metadata/buffer after spill (resident or non-resident) */
+        if (err == NTFS_OK && spilled &&
+            ntfs_frs_find_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0,
+                               &al_hdr, &al_off) == NTFS_OK) {
+            has_al = true;
+            al_nr  = (al_hdr.non_resident != 0u);
+            free(al_buf);
+            al_buf = NULL;
+            al_len = 0;
+            if (!al_nr) {
+                size_t voff = al_off + al_hdr.value_offset;
+                if (!ntfs_range_ok(voff, al_hdr.value_length, frs_size)) {
+                    err = NTFS_ERR_CORRUPT;
+                } else {
+                    al_buf = (uint8_t *)malloc(al_hdr.value_length);
+                    if (!al_buf) {
+                        err = NTFS_ERR_NOMEM;
+                    } else {
+                        memcpy(al_buf, frs + voff, al_hdr.value_length);
+                        al_len = al_hdr.value_length;
                     }
+                }
+            } else {
+                ntfs_attr_handle_t al_h;
+                err = ntfs_attr_open(vol, dir_mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_h);
+                if (err == NTFS_OK) {
+                    if (al_h.data_size > 0u && al_h.data_size <= 262144u) {
+                        al_buf = (uint8_t *)malloc((size_t)al_h.data_size);
+                        if (!al_buf) {
+                            err = NTFS_ERR_NOMEM;
+                        } else {
+                            size_t got = 0;
+                            err = ntfs_attr_pread(&al_h, al_buf, (size_t)al_h.data_size, 0, &got);
+                            if (err == NTFS_OK) {
+                                al_len = got;
+                            }
+                        }
+                    } else if (al_h.data_size > 262144u) {
+                        err = NTFS_ERR_CORRUPT;
+                    }
+                    ntfs_attr_close(&al_h);
                 }
             }
         }

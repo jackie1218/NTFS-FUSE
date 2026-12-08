@@ -845,6 +845,149 @@ static void test_ex_randomized_repair_fuzz(void) {
     TEST_CHECK(fnv1a_bytes("OK", 2) != 0);
 }
 
+/* ==========================================================================
+ * Test 5: Zeroed $SDS Master (Mirror Recovery), Corrupt $SII Rebuild & Spilled Dir (#138 item 4)
+ * ========================================================================== */
+static void test_ex_r3_secure_and_spilled(const char *base_path, const rich_vol_info_t *ri) {
+    char img[256];
+    snprintf(img, sizeof(img), "/tmp/ntfs_ex_r3_%d.img", (int)getpid());
+
+    /* 5A. Zero $Secure:$SDS master half (0..256 KiB), keeping mirror half (256..512 KiB) intact */
+    TEST_REQUIRE_OK(copy_file_raw(base_path, img));
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.skip_journal = true;
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img, &opts, &vol));
+
+        static const uint8_t sds_nm[8] = { '$', 0, 'S', 0, 'D', 0, 'S', 0 };
+        ntfs_attr_handle_t sds;
+        TEST_REQUIRE_OK(ntfs_attr_open(vol, NTFS_MFT_SECURE, NTFS_AT_DATA, sds_nm, 4, &sds));
+        TEST_CHECK(sds.data_size > NTFS_SDS_CHUNK_SIZE);
+        if (sds.data_size > NTFS_SDS_CHUNK_SIZE) {
+            uint8_t *zeros = (uint8_t *)calloc(1, 4096u);
+            if (zeros) {
+                size_t nw = 0;
+                TEST_CHECK_OK(ntfs_attr_pwrite(&sds, zeros, 4096u, 0, &nw));
+                free(zeros);
+            }
+        }
+        ntfs_attr_close(&sds);
+        TEST_REQUIRE_OK(ntfs_volume_close(vol));
+    }
+
+    uint64_t hb = 0, ha = 0;
+    TEST_REQUIRE_OK(test_img_hash_file(img, &hb));
+    TEST_CHECK_EQ_I64(run_chkdsk(img, ""), 3);
+    TEST_REQUIRE_OK(test_img_hash_file(img, &ha));
+    TEST_CHECK_EQ_U64(hb, ha);
+
+    TEST_CHECK_EQ_I64(run_chkdsk(img, "/F"), 1);
+    TEST_CHECK_EQ_I64(run_chkdsk(img, ""), 0);
+
+    /* Verify active_sec_id survived intact via mirror recovery */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.read_only = true;
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img, &opts, &vol));
+        uint8_t sd[512];
+        size_t sd_len = 0;
+        TEST_CHECK_OK(ntfs_secure_lookup(vol, ri->active_sec_id, sd, sizeof(sd), &sd_len));
+        TEST_CHECK(sd_len >= 20u);
+        TEST_CHECK_OK(ntfs_volume_close(vol));
+    }
+
+    /* 5B. Corrupt $Secure:$SII $INDEX_ROOT -> /F rebuilds $SII cleanly */
+    TEST_REQUIRE_OK(copy_file_raw(base_path, img));
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.skip_journal = true;
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img, &opts, &vol));
+
+        uint8_t *frs = (uint8_t *)malloc(vol->boot.mft_record_size);
+        TEST_REQUIRE(frs != NULL);
+        if (ntfs_mft_read_record(vol, NTFS_MFT_SECURE, frs) == NTFS_OK) {
+            static const uint8_t sii_nm[8] = { '$', 0, 'S', 0, 'I', 0, 'I', 0 };
+            ntfs_attr_hdr_t ih;
+            size_t ioff = 0;
+            if (ntfs_frs_find_attr(frs, vol->boot.mft_record_size,
+                                   NTFS_AT_INDEX_ROOT, sii_nm, 4, &ih, &ioff) == NTFS_OK &&
+                !ih.non_resident && ih.value_length >= 32u) {
+                /* Corrupt index_length inside $SII $INDEX_ROOT */
+                uint8_t *ir = frs + ioff + ih.value_offset;
+                ntfs_put_le32(ir + 20u, 0xFFFFu);
+                (void)ntfs_mft_write_record(vol, NTFS_MFT_SECURE, frs);
+            }
+        }
+        free(frs);
+        TEST_REQUIRE_OK(ntfs_volume_close(vol));
+    }
+    TEST_CHECK_EQ_I64(run_chkdsk(img, ""), 3);
+    TEST_CHECK_EQ_I64(run_chkdsk(img, "/F"), 1);
+    TEST_CHECK_EQ_I64(run_chkdsk(img, ""), 0);
+
+    /* 5C. Spilled multi-FRS directory (16 ADS on dir + 10 child files) preserved by /F */
+    TEST_REQUIRE_OK(copy_file_raw(base_path, img));
+    ntfs_mft_no_t sdir = 0;
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img, &opts, &vol));
+        TEST_REQUIRE_OK(ntfs_op_mkdir(vol, NTFS_MFT_ROOT, "spilled_dir", 0755, &sdir, NULL));
+        for (int k = 0; k < 16; ++k) {
+            char xn[64], xv[64];
+            snprintf(xn, sizeof(xn), "user.ntfs.stream.d%02d_spill", k);
+            snprintf(xv, sizeof(xv), "dir-ads-payload-%02d-0123456789abcdef", k);
+            TEST_REQUIRE_OK(ntfs_op_setxattr(vol, sdir, xn, xv, strlen(xv), 0));
+        }
+        bool dir_ok = true;
+        for (int i = 0; i < 10; ++i) {
+            char fn[32];
+            snprintf(fn, sizeof(fn), "child_%02d.txt", i);
+            ntfs_mft_no_t cf = 0;
+            size_t nw = 0;
+            ntfs_err_t ce = ntfs_op_create(vol, sdir, fn, 0644, &cf, NULL);
+            if (ce != NTFS_OK) {
+                TEST_CHECK_OK(ce);
+                dir_ok = false;
+                break;
+            }
+            ce = ntfs_op_write(vol, cf, "SPILLED_DIR_CHILD", 17, 0, &nw);
+            if (ce != NTFS_OK) {
+                TEST_CHECK_OK(ce);
+                dir_ok = false;
+                break;
+            }
+        }
+        TEST_REQUIRE_OK(ntfs_volume_close(vol));
+        if (!dir_ok) {
+            unlink(img);
+            return;
+        }
+    }
+    TEST_CHECK_EQ_I64(run_chkdsk(img, ""), 0);
+    TEST_CHECK_EQ_I64(run_chkdsk(img, "/F"), 0);
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.read_only = true;
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img, &opts, &vol));
+        size_t cnt = 0;
+        TEST_CHECK_OK(ntfs_op_readdir(vol, sdir, 0, false, count_dir_cb, &cnt));
+        TEST_CHECK_EQ_U64(cnt, 10u);
+        TEST_CHECK_OK(ntfs_volume_close(vol));
+    }
+
+    unlink(img);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || argv[1][0] == '\0') {
         fprintf(stderr, "Usage: test_chkdsk_exhaustive <ntfs-chkdsk> [ntfs-fuse]\n");
@@ -905,6 +1048,18 @@ int main(int argc, char **argv) {
     }
 
     RUN_TEST(test_ex_randomized_repair_fuzz);
+
+    g_ntfs_test_stats.tests_run++;
+    g_ntfs_test_stats.current_test = "test_ex_r3_secure_and_spilled";
+    g_ntfs_test_stats.current_failed = false;
+    test_ex_r3_secure_and_spilled(base_img.path, &ri);
+    if (g_ntfs_test_stats.current_failed) {
+        g_ntfs_test_stats.tests_failed++;
+        fprintf(stderr, "[FAIL] test_ex_r3_secure_and_spilled\n");
+    } else {
+        g_ntfs_test_stats.tests_passed++;
+        printf("[PASS] test_ex_r3_secure_and_spilled\n");
+    }
 
     test_img_destroy(&base_img);
     TEST_SUMMARY("test_chkdsk_exhaustive");

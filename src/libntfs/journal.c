@@ -505,13 +505,19 @@ ntfs_err_t ntfs_journal_open(ntfs_volume_t *vol, ntfs_journal_t **out_j) {
             sel = &r1;
         } else if (r1.is_chkd) {
             sel = &r0;
-        } else if (r0.current_lsn > r1.current_lsn ||
-                   (r0.current_lsn == r1.current_lsn && r0.open_count >= r1.open_count)) {
-            sel = &r0;
-            j->rstr_ping_pong = 1u;
         } else {
-            sel = &r1;
-            j->rstr_ping_pong = 0u;
+            bool r0_dirty = (r0.flags & NTFS_LFS_RESTART_VOLUME_CLEAN) == 0;
+            bool r1_dirty = (r1.flags & NTFS_LFS_RESTART_VOLUME_CLEAN) == 0;
+            if (r0.current_lsn > r1.current_lsn ||
+                (r0.current_lsn == r1.current_lsn &&
+                 (r0.open_count > r1.open_count ||
+                  (r0.open_count == r1.open_count && (r0_dirty || !r1_dirty))))) {
+                sel = &r0;
+                j->rstr_ping_pong = 1u;
+            } else {
+                sel = &r1;
+                j->rstr_ping_pong = 0u;
+            }
         }
     } else if (r0.valid) {
         sel = &r0;
@@ -1967,7 +1973,11 @@ ntfs_err_t ntfs_journal_mark_dirty(ntfs_journal_t *j) {
     }
 
     pthread_mutex_lock(&j->lock);
+    bool was_ready = j->initialized_for_write;
     ntfs_err_t err = ensure_write_ready_locked(j);
+    if (err == NTFS_OK && was_ready) {
+        j->open_count++;
+    }
     if (err == NTFS_OK) {
         if (j->client_restart_lsn == 0) {
             /* Write an initial restart record so dirty RSTR has a valid client_restart_lsn */

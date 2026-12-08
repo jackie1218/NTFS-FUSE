@@ -396,6 +396,168 @@ static void test_reg2_powerloss_and_rollback_crc(void) {
     test_img_destroy(&img);
 }
 
+/* ==========================================================================
+ * 5. Post-Recovery 2nd-Crash $LogFile Regression (#138 item 2)
+ * ========================================================================== */
+static void test_reg3_journal_second_crash(void) {
+    test_img_t img;
+    TEST_REQUIRE_OK(test_img_create(NULL, 16, 4096, 512, "CRASH2", &img));
+
+    /* Phase 1: Seed initial file, log an uncommitted txn, simulate Crash #1 */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+        ntfs_mft_no_t f0 = 0;
+        size_t nw = 0;
+        TEST_REQUIRE_OK(ntfs_op_create(vol, NTFS_MFT_ROOT, "base.txt", 0644, &f0, NULL));
+        TEST_REQUIRE_OK(ntfs_op_write(vol, f0, "BASE_OK", 7, 0, &nw));
+        TEST_REQUIRE_OK(ntfs_volume_sync(vol));
+
+        if (vol->journal) {
+            ntfs_txn_id_t txn = 0;
+            if (ntfs_journal_txn_begin(vol->journal, &txn) == NTFS_OK) {
+                ntfs_lcn_t lcn = (ntfs_lcn_t)vol->boot.mft_lcn;
+                uint8_t dummy[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+                ntfs_lsn_t lsn = 0;
+                (void)ntfs_journal_log_op(vol->journal, txn,
+                                          NTFS_LOG_NOOP, NTFS_LOG_NOOP,
+                                          NTFS_MFT_ROOT, 0, &lcn, 1, 0, 0,
+                                          dummy, sizeof(dummy),
+                                          dummy, sizeof(dummy), &lsn);
+                if (lsn > 0) {
+                    (void)ntfs_journal_flush_to_lsn(vol->journal, lsn);
+                }
+            }
+        }
+        /* Simulate sudden crash #1 without commit or clean unmount */
+        vol->opts.read_only = true;
+        (void)ntfs_volume_close(vol);
+    }
+
+    /* Phase 2: Recover RW from Crash #1, write new committed data, simulate Crash #2 */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.recover = true;
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+
+        ntfs_mft_no_t f1 = 0;
+        size_t nw = 0;
+        TEST_REQUIRE_OK(ntfs_op_create(vol, NTFS_MFT_ROOT, "after_crash1.txt", 0644, &f1, NULL));
+        TEST_REQUIRE_OK(ntfs_op_write(vol, f1, "POST_CRASH1_COMMITTED_DATA", 26, 0, &nw));
+        TEST_REQUIRE_OK(ntfs_volume_sync(vol));
+
+        /* Simulate sudden crash #2 */
+        vol->opts.read_only = true;
+        (void)ntfs_volume_close(vol);
+    }
+
+    /* Phase 3: Recover RW from Crash #2 -> verify post-Crash-1 data was NEVER rolled back */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.recover = true;
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+
+        ntfs_mft_no_t f1 = 0;
+        TEST_REQUIRE_OK(ntfs_op_lookup(vol, NTFS_MFT_ROOT, "after_crash1.txt", &f1, NULL));
+        char buf[64];
+        size_t nr = 0;
+        TEST_CHECK_OK(ntfs_op_read(vol, f1, buf, 26, 0, &nr));
+        TEST_CHECK_EQ_U64(nr, 26u);
+        TEST_CHECK_MEM_EQ(buf, "POST_CRASH1_COMMITTED_DATA", 26);
+        TEST_CHECK_OK(ntfs_volume_close(vol));
+    }
+
+    test_img_destroy(&img);
+}
+
+/* ==========================================================================
+ * 6. LZNT1 Partial Uncompressed CU Extend & Resident fallocate(KEEP_SIZE) (#138 item 3)
+ * ========================================================================== */
+static void test_reg3_lznt1_partial_cu_and_resident_fallocate(void) {
+    test_img_t img;
+    TEST_REQUIRE_OK(test_img_create(NULL, 16, 4096, 512, "LZ_FALC", &img));
+
+    ntfs_mount_opts_t opts;
+    ntfs_mount_opts_default(&opts);
+    ntfs_volume_t *vol = NULL;
+    TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+
+    /* A. LZNT1 extend on incompressible partial final CU (10 KiB random -> write at 20 KiB) */
+    ntfs_mft_no_t fc = 0;
+    TEST_REQUIRE_OK(ntfs_op_create(vol, NTFS_MFT_ROOT, "lz_incomp.bin", 0644, &fc, NULL));
+    ntfs_setattr_req_t sr;
+    memset(&sr, 0, sizeof(sr));
+    sr.mask = NTFS_SETATTR_DOS_ATTRS;
+    sr.dos_attrs = NTFS_FA_ARCHIVE | NTFS_FA_COMPRESSED;
+    (void)ntfs_op_setattr(vol, fc, &sr, NULL);
+
+    const size_t part_sz = 10u * 1024u;
+    uint8_t *rnd = (uint8_t *)malloc(part_sz);
+    uint8_t *rd = (uint8_t *)malloc(24u * 1024u);
+    if (!rnd || !rd) {
+        free(rd);
+        free(rnd);
+        (void)ntfs_volume_close(vol);
+        test_img_destroy(&img);
+        TEST_REQUIRE(false);
+    }
+    uint32_t rng = 0xCAFE1234u;
+    for (size_t i = 0; i < part_sz; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        rnd[i] = (uint8_t)(rng >> 24);
+    }
+    size_t nw = 0, nr = 0;
+    TEST_REQUIRE_OK(ntfs_op_write(vol, fc, rnd, part_sz, 0, &nw));
+    TEST_CHECK_EQ_U64(nw, part_sz);
+
+    uint8_t tail_pat[4096];
+    memset(tail_pat, 0x5E, sizeof(tail_pat));
+    TEST_REQUIRE_OK(ntfs_op_write(vol, fc, tail_pat, sizeof(tail_pat), 20u * 1024u, &nw));
+    TEST_CHECK_EQ_U64(nw, sizeof(tail_pat));
+
+    memset(rd, 0xAA, 24u * 1024u);
+    TEST_CHECK_OK(ntfs_op_read(vol, fc, rd, 24u * 1024u, 0, &nr));
+    TEST_CHECK_EQ_U64(nr, 24u * 1024u);
+    TEST_CHECK_MEM_EQ(rd, rnd, part_sz);
+    bool gap_zero = true;
+    for (size_t i = part_sz; i < 20u * 1024u; ++i) {
+        if (rd[i] != 0) {
+            gap_zero = false;
+            break;
+        }
+    }
+    TEST_CHECK(gap_zero);
+    TEST_CHECK_MEM_EQ(rd + 20u * 1024u, tail_pat, sizeof(tail_pat));
+    free(rd);
+    free(rnd);
+
+    /* B. fallocate(FALLOC_FL_KEEP_SIZE) on a small 32-byte resident file */
+    ntfs_mft_no_t fr = 0;
+    TEST_REQUIRE_OK(ntfs_op_create(vol, NTFS_MFT_ROOT, "res_falloc.bin", 0644, &fr, NULL));
+    const char *small = "RESIDENT_32_BYTE_PAYLOAD_1234567";
+    TEST_REQUIRE_OK(ntfs_op_write(vol, fr, small, 32, 0, &nw));
+    TEST_CHECK_OK(ntfs_op_fallocate(vol, fr, FALLOC_FL_KEEP_SIZE, 0, 16384));
+
+    ntfs_stat_t st;
+    TEST_CHECK_OK(ntfs_op_getattr(vol, fr, &st));
+    TEST_CHECK_EQ_U64(st.size, 32ULL);
+    TEST_CHECK(st.allocated_bytes >= 16384ULL);
+
+    char rsmall[32];
+    TEST_CHECK_OK(ntfs_op_read(vol, fr, rsmall, 32, 0, &nr));
+    TEST_CHECK_EQ_U64(nr, 32u);
+    TEST_CHECK_MEM_EQ(rsmall, small, 32);
+
+    TEST_CHECK_OK(ntfs_volume_close(vol));
+    test_img_destroy(&img);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && argv[1][0] != '\0') {
         g_chkdsk_bin = argv[1];
@@ -404,5 +566,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_reg2_runlist_msb0_and_lznt1_truncate);
     RUN_TEST(test_reg2_chkdsk_preserves_complex_valid_files);
     RUN_TEST(test_reg2_powerloss_and_rollback_crc);
+    RUN_TEST(test_reg3_journal_second_crash);
+    RUN_TEST(test_reg3_lznt1_partial_cu_and_resident_fallocate);
     TEST_SUMMARY("test_dataloss_reg");
 }

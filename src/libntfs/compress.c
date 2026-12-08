@@ -1782,7 +1782,9 @@ ntfs_err_t ntfs_wof_decompress_on_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no
         data_attr.data_size        = uncomp_size;
         data_attr.initialized_size = 0;
         data_attr.compressed_size  = 0;
-        if (ntfs_attr_persist_nonresident(&data_attr) == NTFS_OK && vol->alloc != NULL) {
+        if (data_attr.non_resident &&
+            ntfs_attr_persist_nonresident(&data_attr) == NTFS_OK &&
+            vol->alloc != NULL) {
             (void)ntfs_free_clusters(vol->alloc, &rollback_rl);
         }
         ntfs_runlist_free(&rollback_rl);
@@ -1821,82 +1823,161 @@ ntfs_err_t ntfs_wof_decompress_on_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no
     if (frs == NULL) {
         return NTFS_ERR_NOMEM;
     }
-    if (ntfs_mft_read_record(vol, mft_no, frs) == NTFS_OK) {
-        ntfs_attr_hdr_t ahdr;
-        size_t aoff = 0;
-        if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_DATA,
-                               NTFS_WOF_ADS_UTF16LE, 17, &ahdr, &aoff) == NTFS_OK) {
-            if (ntfs_frs_delete_attr_at(frs, frs_size, aoff) == NTFS_OK) {
-                (void)ntfs_mft_write_record(vol, mft_no, frs);
-            }
-        }
-    }
-    /* If $ATTRIBUTE_LIST exists, also remove WofCompressedData from any extension FRS & AL */
+
+    /* Update $ATTRIBUTE_LIST BEFORE deleting/freeing any extension FRSs */
     ntfs_attr_handle_t al_attr;
-    if (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_attr) == NTFS_OK &&
-        al_attr.data_size > 0 && al_attr.data_size <= 256u * 1024u) {
-        size_t al_len = (size_t)al_attr.data_size;
-        uint8_t *al_buf = (uint8_t *)malloc(al_len);
-        uint8_t *new_al = (uint8_t *)malloc(al_len);
-        if (al_buf != NULL && new_al != NULL) {
-            size_t got = 0;
-            if (ntfs_attr_pread(&al_attr, al_buf, al_len, 0, &got) == NTFS_OK) {
-                size_t pos = 0, out_pos = 0;
-                bool al_changed = false;
-                while (pos + 26u <= got) {
-                    uint32_t etype = ntfs_le32(al_buf + pos);
-                    uint16_t elen  = ntfs_le16(al_buf + pos + 4u);
-                    uint8_t  enlen = al_buf[pos + 6u];
-                    uint8_t  enoff = al_buf[pos + 7u];
-                    if (elen < 26u || pos + elen > got) {
-                        break;
-                    }
-                    bool is_wof_ads = (etype == NTFS_AT_DATA && enlen == 17u &&
-                                       (size_t)enoff + 34u <= elen &&
-                                       memcmp(al_buf + pos + enoff, NTFS_WOF_ADS_UTF16LE, 34u) == 0);
-                    if (is_wof_ads) {
-                        ntfs_mft_no_t ext_no = NTFS_MFT_NO(ntfs_le64(al_buf + pos + 16u));
-                        if (ext_no != mft_no && ntfs_mft_read_record(vol, ext_no, frs) == NTFS_OK) {
-                            ntfs_attr_hdr_t eah;
-                            size_t eaoff = 0;
-                            if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_DATA,
-                                                   NTFS_WOF_ADS_UTF16LE, 17, &eah, &eaoff) == NTFS_OK) {
-                                if (ntfs_frs_delete_attr_at(frs, frs_size, eaoff) == NTFS_OK) {
-                                    ntfs_attr_iter_t eit;
-                                    ntfs_attr_hdr_t dummy_h;
-                                    size_t dummy_o = 0;
-                                    bool ext_empty = (ntfs_attr_iter_init(frs, frs_size, &eit) == NTFS_OK &&
-                                                      ntfs_attr_iter_next(&eit, &dummy_h, &dummy_o) != NTFS_OK);
-                                    if (ext_empty && ext_no >= NTFS_FIRST_USER_MFT) {
-                                        (void)ntfs_mft_free_record(vol, ext_no);
-                                    } else {
-                                        (void)ntfs_mft_write_record(vol, ext_no, frs);
+    bool has_al = (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST,
+                                  NULL, 0, &al_attr) == NTFS_OK);
+    if (has_al) {
+        ntfs_mft_no_t *ext_list = NULL;
+        size_t ext_count = 0, ext_cap = 0;
+        bool base_cleaned = false;
+        bool al_commit_ok = true;
+
+        if (al_attr.data_size > 0 && al_attr.data_size <= 256u * 1024u) {
+            size_t al_len = (size_t)al_attr.data_size;
+            uint8_t *al_buf = (uint8_t *)malloc(al_len);
+            uint8_t *new_al = (uint8_t *)malloc(al_len);
+            if (al_buf != NULL && new_al != NULL) {
+                size_t got = 0;
+                if (ntfs_attr_pread(&al_attr, al_buf, al_len, 0, &got) == NTFS_OK) {
+                    size_t pos = 0, out_pos = 0;
+                    bool al_changed = false;
+                    while (pos + 26u <= got) {
+                        uint32_t etype = ntfs_le32(al_buf + pos);
+                        uint16_t elen  = ntfs_le16(al_buf + pos + 4u);
+                        uint8_t  enlen = al_buf[pos + 6u];
+                        uint8_t  enoff = al_buf[pos + 7u];
+                        if (elen < 26u || pos + elen > got) {
+                            break;
+                        }
+                        bool is_wof_ads = (etype == NTFS_AT_DATA && enlen == 17u &&
+                                           (size_t)enoff + 34u <= elen &&
+                                           memcmp(al_buf + pos + enoff, NTFS_WOF_ADS_UTF16LE, 34u) == 0);
+                        if (is_wof_ads) {
+                            ntfs_mft_no_t ext_no = NTFS_MFT_NO(ntfs_le64(al_buf + pos + 16u));
+                            if (ext_no != mft_no) {
+                                bool dup = false;
+                                for (size_t k = 0; k < ext_count; ++k) {
+                                    if (ext_list[k] == ext_no) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) {
+                                    if (ext_count == ext_cap) {
+                                        size_t nc = (ext_cap == 0) ? 4u : ext_cap * 2u;
+                                        ntfs_mft_no_t *np = (ntfs_mft_no_t *)realloc(
+                                            ext_list, nc * sizeof(*np));
+                                        if (np != NULL) {
+                                            ext_list = np;
+                                            ext_cap  = nc;
+                                        }
+                                    }
+                                    if (ext_count < ext_cap) {
+                                        ext_list[ext_count++] = ext_no;
                                     }
                                 }
                             }
+                            al_changed = true;
+                        } else {
+                            memcpy(new_al + out_pos, al_buf + pos, elen);
+                            out_pos += elen;
                         }
-                        al_changed = true;
-                    } else {
-                        memcpy(new_al + out_pos, al_buf + pos, elen);
-                        out_pos += elen;
+                        pos += elen;
                     }
-                    pos += elen;
+
+                    if (al_changed) {
+                        if (!al_attr.non_resident) {
+                            /* Atomically replace resident $ATTRIBUTE_LIST + delete base WofCompressedData */
+                            if (ntfs_mft_read_record(vol, mft_no, frs) == NTFS_OK) {
+                                ntfs_attr_hdr_t ahdr;
+                                size_t aoff = 0;
+                                ntfs_err_t al_err = ntfs_frs_find_attr(
+                                    frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &ahdr, &aoff);
+                                if (al_err == NTFS_OK) {
+                                    al_err = ntfs_frs_delete_attr_at(frs, frs_size, aoff);
+                                }
+                                if (al_err == NTFS_OK && out_pos > 0) {
+                                    al_err = ntfs_frs_insert_resident_attr(
+                                        frs, frs_size, NTFS_AT_ATTRIBUTE_LIST,
+                                        NULL, 0, 0, new_al, out_pos);
+                                }
+                                if (al_err == NTFS_OK &&
+                                    ntfs_frs_find_attr(frs, frs_size, NTFS_AT_DATA,
+                                                       NTFS_WOF_ADS_UTF16LE, 17,
+                                                       &ahdr, &aoff) == NTFS_OK) {
+                                    (void)ntfs_frs_delete_attr_at(frs, frs_size, aoff);
+                                }
+                                if (al_err == NTFS_OK) {
+                                    al_err = ntfs_mft_write_record(vol, mft_no, frs);
+                                }
+                                al_commit_ok = (al_err == NTFS_OK);
+                                base_cleaned = al_commit_ok;
+                            } else {
+                                al_commit_ok = false;
+                            }
+                        } else {
+                            /* Non-resident $ATTRIBUTE_LIST: pwrite + truncate BEFORE touching ext/base FRS */
+                            size_t wr = 0;
+                            ntfs_err_t al_err = NTFS_OK;
+                            if (out_pos > 0) {
+                                al_err = ntfs_attr_pwrite(&al_attr, new_al, out_pos, 0, &wr);
+                            }
+                            if (al_err == NTFS_OK) {
+                                al_err = ntfs_attr_truncate(&al_attr, out_pos);
+                            }
+                            al_commit_ok = (al_err == NTFS_OK);
+                        }
+                    }
                 }
-                if (al_changed) {
-                    size_t wr = 0;
-                    ntfs_err_t al_err = NTFS_OK;
-                    if (out_pos > 0) {
-                        al_err = ntfs_attr_pwrite(&al_attr, new_al, out_pos, 0, &wr);
-                    }
-                    if (al_err == NTFS_OK) {
-                        (void)ntfs_attr_truncate(&al_attr, out_pos);
+            }
+            free(al_buf);
+            free(new_al);
+        }
+        ntfs_attr_close(&al_attr);
+
+        if (al_commit_ok) {
+            if (!base_cleaned && ntfs_mft_read_record(vol, mft_no, frs) == NTFS_OK) {
+                ntfs_attr_hdr_t ahdr;
+                size_t aoff = 0;
+                if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_DATA,
+                                       NTFS_WOF_ADS_UTF16LE, 17, &ahdr, &aoff) == NTFS_OK &&
+                    ntfs_frs_delete_attr_at(frs, frs_size, aoff) == NTFS_OK) {
+                    (void)ntfs_mft_write_record(vol, mft_no, frs);
+                }
+            }
+            for (size_t k = 0; k < ext_count; ++k) {
+                ntfs_mft_no_t ext_no = ext_list[k];
+                if (ntfs_mft_read_record(vol, ext_no, frs) == NTFS_OK) {
+                    ntfs_attr_hdr_t eah;
+                    size_t eaoff = 0;
+                    if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_DATA,
+                                           NTFS_WOF_ADS_UTF16LE, 17, &eah, &eaoff) == NTFS_OK &&
+                        ntfs_frs_delete_attr_at(frs, frs_size, eaoff) == NTFS_OK) {
+                        ntfs_attr_iter_t eit;
+                        ntfs_attr_hdr_t dummy_h;
+                        size_t dummy_o = 0;
+                        bool ext_empty = (ntfs_attr_iter_init(frs, frs_size, &eit) == NTFS_OK &&
+                                          ntfs_attr_iter_next(&eit, &dummy_h, &dummy_o) != NTFS_OK);
+                        if (ext_empty && ext_no >= NTFS_FIRST_USER_MFT) {
+                            (void)ntfs_mft_free_record(vol, ext_no);
+                        } else {
+                            (void)ntfs_mft_write_record(vol, ext_no, frs);
+                        }
                     }
                 }
             }
         }
-        free(al_buf);
-        free(new_al);
-        ntfs_attr_close(&al_attr);
+        free(ext_list);
+    } else if (ntfs_mft_read_record(vol, mft_no, frs) == NTFS_OK) {
+        ntfs_attr_hdr_t ahdr;
+        size_t aoff = 0;
+        if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_DATA,
+                               NTFS_WOF_ADS_UTF16LE, 17, &ahdr, &aoff) == NTFS_OK &&
+            ntfs_frs_delete_attr_at(frs, frs_size, aoff) == NTFS_OK) {
+            (void)ntfs_mft_write_record(vol, mft_no, frs);
+        }
     }
     free(frs);
 

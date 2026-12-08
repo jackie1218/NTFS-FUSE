@@ -1516,9 +1516,9 @@ ntfs_err_t chkdsk_stage1(chkdsk_ctx_t *ctx) {
      * so any NOSPC spill via ntfs_attr_persist_nonresident allocates from verified bitmaps!
      */
     if (ctx->opts.fix) {
-        (void)chkdsk_sync_bitmaps(ctx, true);
-        if (ctx->vol->alloc == NULL) {
-            (void)ntfs_alloc_init(ctx->vol, ctx->vol->opts.mft_zone_tier, &ctx->vol->alloc);
+        err = chkdsk_sync_bitmaps(ctx, true);
+        if (err != NTFS_OK) {
+            return err;
         }
         /* Pick up any clusters allocated if $MFT:$BITMAP grew during chkdsk_sync_bitmaps */
         sync_vol_bitmap_from_alloc(ctx);

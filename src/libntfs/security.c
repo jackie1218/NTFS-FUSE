@@ -729,6 +729,7 @@ static bool sec_splice_live_al(uint8_t *orig_frs, const uint8_t *live_frs, size_
     memmove(orig_frs + ins_off + lhdr.length, orig_frs + ins_off,
             (size_t)mhdr.bytes_in_use - ins_off);
     memcpy(orig_frs + ins_off, live_frs + loff, lhdr.length);
+    ntfs_put_le16(orig_frs + ins_off + 0x0E, ohdr.instance);
     mhdr.bytes_in_use += lhdr.length;
     return ntfs_mft_write_hdr(orig_frs, frs_size, &mhdr) == NTFS_OK;
 }
@@ -1491,8 +1492,8 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
                 (void)ntfs_free_clusters(vol->alloc, &rb_ea_rl);
             }
         }
-        if (has_al && orig_al_nr && al_rb_err == NTFS_OK && !wrote_orig && live_al) {
-            /* Keep on-disk AL coherent with actual post-spill live_frs */
+        if (has_al && orig_al_nr && !wrote_orig && live_al) {
+            /* Keep on-disk AL coherent with actual post-spill live_frs (never hybrid) */
             (void)sec_al_write_bytes(vol, mft_no, live_al, live_al_len);
         }
         free(live_al);

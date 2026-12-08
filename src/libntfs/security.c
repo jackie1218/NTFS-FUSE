@@ -952,8 +952,8 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
 
     /* Pre-spill on unmodified base FRS before deleting anything so rollback snapshot is always valid */
     if (new_len > 0) {
-        const size_t min_need = 32u + 80u; /* 32B $EA_INFORMATION + 80B non-res $EA header budget */
-        const size_t res_need = (new_len <= frs_size) ? (32u + NTFS_ALIGN8(24u + new_len)) : 0u;
+        const size_t min_need = 32u + 80u + 64u; /* 32B $EA_INFO + 80B non-res $EA hdr + 64B AL growth */
+        const size_t res_need = (new_len <= frs_size) ? (32u + NTFS_ALIGN8(24u + new_len) + 64u) : 0u;
         for (int sp = 0; sp < 4; ++sp) {
             ntfs_mft_hdr_t chdr;
             if (ntfs_mft_parse_hdr(frs, frs_size, &chdr) != NTFS_OK) {
@@ -990,7 +990,7 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
             }
             ntfs_err_t serr = ntfs_mft_spill_to_extension(vol, mft_no, frs);
             if (serr != NTFS_OK) {
-                if (free_after_del < min_need) {
+                if (free_after_del < min_need || nr_al_tight) {
                     err = serr;
                 }
                 break;
@@ -1278,14 +1278,19 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
             }
         }
 
+        ntfs_err_t al_rb_err = NTFS_ERR_INVAL;
         if (has_al && orig_al_nr && orig_al) {
-            (void)sec_al_write_bytes(vol, mft_no, orig_al, orig_al_len);
-            uint8_t *live_frs = (uint8_t *)malloc(frs_size);
-            if (!live_frs || ntfs_mft_read_record(vol, mft_no, live_frs) != NTFS_OK ||
-                !sec_splice_live_al(orig_frs, live_frs, frs_size)) {
+            al_rb_err = sec_al_write_bytes(vol, mft_no, orig_al, orig_al_len);
+            if (al_rb_err != NTFS_OK) {
                 can_write_orig = false;
+            } else {
+                uint8_t *live_frs = (uint8_t *)malloc(frs_size);
+                if (!live_frs || ntfs_mft_read_record(vol, mft_no, live_frs) != NTFS_OK ||
+                    !sec_splice_live_al(orig_frs, live_frs, frs_size)) {
+                    can_write_orig = false;
+                }
+                free(live_frs);
             }
-            free(live_frs);
         } else if (has_al && !orig_al_nr) {
             ntfs_attr_handle_t cur_al;
             if (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &cur_al) == NTFS_OK) {
@@ -1296,13 +1301,21 @@ ntfs_err_t ntfs_wsl_meta_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
             }
         }
 
-        if (can_write_orig && ntfs_mft_write_record(vol, mft_no, orig_frs) == NTFS_OK && vol->alloc) {
-            if (free_rb_al) {
-                (void)ntfs_free_clusters(vol->alloc, &rb_al_rl);
+        bool wrote_orig = false;
+        if (can_write_orig && ntfs_mft_write_record(vol, mft_no, orig_frs) == NTFS_OK) {
+            wrote_orig = true;
+            if (vol->alloc) {
+                if (free_rb_al) {
+                    (void)ntfs_free_clusters(vol->alloc, &rb_al_rl);
+                }
+                if (free_rb_ea) {
+                    (void)ntfs_free_clusters(vol->alloc, &rb_ea_rl);
+                }
             }
-            if (free_rb_ea) {
-                (void)ntfs_free_clusters(vol->alloc, &rb_ea_rl);
-            }
+        }
+        if (has_al && orig_al_nr && al_rb_err == NTFS_OK && !wrote_orig && new_al) {
+            /* Keep on-disk AL coherent with live_frs if orig_frs could not be written */
+            (void)sec_al_write_bytes(vol, mft_no, new_al, new_al_len);
         }
         ntfs_runlist_free(&rb_al_rl);
         ntfs_runlist_free(&rb_ea_rl);

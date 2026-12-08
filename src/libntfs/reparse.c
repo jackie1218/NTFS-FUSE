@@ -993,7 +993,31 @@ ntfs_err_t ntfs_reparse_set(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         }
     }
 
-    /* Commit base FRS -> $ATTRIBUTE_LIST (auto-promotes on overflow) -> $REPARSE_POINT payload */
+    /* Replace resident $ATTRIBUTE_LIST in-memory when it fits (atomic single-FRS commit);
+     * otherwise defer to rp_al_write_bytes (auto-promotes resident AL on overflow). */
+    bool al_pwrite_after = orig_al_nr;
+    if (err == NTFS_OK && has_al && !orig_al_nr && new_al) {
+        ntfs_attr_hdr_t ral_hdr;
+        size_t ral_off = 0;
+        ntfs_mft_hdr_t chdr;
+        if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST, NULL, 0,
+                               &ral_hdr, &ral_off) == NTFS_OK &&
+            ntfs_mft_parse_hdr(frs, frs_size, &chdr) == NTFS_OK) {
+            size_t new_al_attr_len = NTFS_ALIGN8(24u + new_al_len);
+            size_t free_bytes      = (chdr.bytes_allocated > chdr.bytes_in_use)
+                                         ? (size_t)(chdr.bytes_allocated - chdr.bytes_in_use)
+                                         : 0u;
+            if (new_al_attr_len <= (size_t)ral_hdr.length + free_bytes) {
+                (void)ntfs_frs_delete_attr_at(frs, frs_size, ral_off);
+                err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_ATTRIBUTE_LIST,
+                                                    NULL, 0, 0u, new_al, new_al_len);
+            } else {
+                al_pwrite_after = true;
+            }
+        }
+    }
+
+    /* Commit base FRS -> $ATTRIBUTE_LIST (if non-res or promoted) -> $REPARSE_POINT payload */
     bool base_written   = false;
     bool pwrite_started = false;
     if (err == NTFS_OK) {
@@ -1002,7 +1026,7 @@ ntfs_err_t ntfs_reparse_set(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
             base_written = true;
         }
     }
-    if (err == NTFS_OK && has_al) {
+    if (err == NTFS_OK && has_al && al_pwrite_after) {
         err = rp_al_write_bytes(vol, mft_no, new_al, new_al_len);
     }
     if (err == NTFS_OK && need_pwrite) {
@@ -1093,13 +1117,25 @@ ntfs_err_t ntfs_reparse_set(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
             }
             free(live_frs);
         } else if (!orig_al_nr) {
+            bool cur_al_promoted = false;
             ntfs_attr_handle_t cur_al;
             if (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &cur_al) == NTFS_OK) {
-                if (cur_al.non_resident && ntfs_runlist_merge(&rb_al_rl, &cur_al.runlist) == NTFS_OK) {
-                    free_rb_al = true;
+                if (cur_al.non_resident) {
+                    cur_al_promoted = true;
+                    if (ntfs_runlist_merge(&rb_al_rl, &cur_al.runlist) == NTFS_OK) {
+                        free_rb_al = true;
+                    }
                 }
                 ntfs_attr_close(&cur_al);
             }
+            if (!wrote_orig && can_write_orig && ntfs_mft_write_record(vol, mft_no, orig_frs) == NTFS_OK) {
+                wrote_orig = true;
+            }
+            if (!wrote_orig && cur_al_promoted && has_al && !pwrite_started && orig_al) {
+                /* Promoted non-res AL has data_size == orig_al_len: restore clean orig_al (0 MFT writes) */
+                (void)rp_al_write_bytes(vol, mft_no, orig_al, orig_al_len);
+            }
+            can_write_orig = false;
         }
 
         if (!wrote_orig && can_write_orig && ntfs_mft_write_record(vol, mft_no, orig_frs) == NTFS_OK) {

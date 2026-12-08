@@ -537,6 +537,9 @@ static ntfs_err_t resolve_crosslinks(chkdsk_ctx_t *ctx) {
 
     for (size_t i = 0; i < ctx->crosslink_count; i++) {
         chkdsk_crosslink_t *cl = &ctx->crosslinks[i];
+        if (cl->resolved) {
+            continue;
+        }
         if (cl->owner_frs == NTFS_MFT_BOOT && cl->vcn == 0) {
             chkdsk_add_finding(ctx, 1, CHKDSK_SEV_FATAL, false, NTFS_MFT_BOOT,
                                "Refusing to relocate $Boot VCN 0 off LCN 0.");

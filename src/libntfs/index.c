@@ -4211,13 +4211,29 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
             }
             can_write_orig = false; /* Already handled write above */
         } else if (has_al && !al_nr) {
+            bool cur_al_promoted = false;
             ntfs_attr_handle_t cur_al;
             if (ntfs_attr_open(vol, dir_mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &cur_al) == NTFS_OK) {
-                if (cur_al.non_resident && ntfs_runlist_merge(&rb_al_rl, &cur_al.runlist) == NTFS_OK) {
-                    free_rb_al = true;
+                if (cur_al.non_resident) {
+                    cur_al_promoted = true;
+                    if (ntfs_runlist_merge(&rb_al_rl, &cur_al.runlist) == NTFS_OK) {
+                        free_rb_al = true;
+                    }
                 }
                 ntfs_attr_close(&cur_al);
             }
+            bool wrote_orig = false;
+            if (can_write_orig && ntfs_mft_write_record(vol, dir_mft_no, orig_frs) == NTFS_OK) {
+                wrote_orig = true;
+                if (free_rb_al && vol->alloc) {
+                    (void)ntfs_free_clusters(vol->alloc, &rb_al_rl);
+                }
+            }
+            if (!wrote_orig && cur_al_promoted && al_buf) {
+                /* Promoted non-res AL has data_size == al_len: restore clean al_buf (0 MFT writes) */
+                (void)idx_al_write_bytes(vol, dir_mft_no, al_buf, al_len);
+            }
+            can_write_orig = false;
         }
         if (can_write_orig && ntfs_mft_write_record(vol, dir_mft_no, orig_frs) == NTFS_OK &&
             free_rb_al && vol->alloc) {

@@ -123,6 +123,9 @@ typedef struct chkdsk_frs_info {
     bool           indexed;
     bool           non_resident_data;
     bool           force_found_xxx;
+    bool           has_attr_list;
+    bool           attr_list_verified;
+    bool           has_compressed_size;
     uint16_t       seq_no;
     uint16_t       link_count;
     uint32_t       security_id;
@@ -132,6 +135,7 @@ typedef struct chkdsk_frs_info {
     ntfs_mft_no_t  base_frs;
     uint64_t       data_size;
     uint64_t       alloc_size;
+    uint64_t       compressed_size;
     ntfs_time_t    cr_time;
     ntfs_time_t    mtime;
     ntfs_time_t    ctime;
@@ -190,6 +194,7 @@ typedef struct chkdsk_ctx {
     bool                volume_dirty_initially;
     bool                log_replayed;
     bool                mounted_rw_warning;
+    bool                need_upcase_repair;
 
     /* Stage 1-5 tracking */
     uint64_t            total_mft_records;

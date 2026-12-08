@@ -46,6 +46,20 @@ else()
 endif()
 set_tests_properties(unit.fuzz PROPERTIES LABELS "unit;fuzz")
 
+# Round-2 Deep Data-Loss & Power-Loss Regression Suite
+add_executable(test_dataloss_reg unit/test_dataloss_reg.c)
+target_link_libraries(test_dataloss_reg PRIVATE
+    ntfs_test_common
+    ntfs::libntfs
+    ntfs_compile_opts
+)
+if(TARGET ntfs-chkdsk)
+    add_test(NAME unit.dataloss_reg COMMAND test_dataloss_reg $<TARGET_FILE:ntfs-chkdsk>)
+else()
+    add_test(NAME unit.dataloss_reg COMMAND test_dataloss_reg)
+endif()
+set_tests_properties(unit.dataloss_reg PROPERTIES LABELS "unit;dataloss")
+
 # Tier 3: ntfs-chkdsk Corruption Injection & Repair E2E Suite
 add_executable(ntfs_corrupt chkdsk/ntfs_corrupt.c)
 target_link_libraries(ntfs_corrupt PRIVATE
@@ -78,6 +92,13 @@ if(TARGET ntfs-fuse AND TARGET ntfs-chkdsk)
                 $<TARGET_FILE:ntfs-chkdsk>
     )
     set_tests_properties(fuse.stress PROPERTIES LABELS "fuse;stress")
+
+    add_test(NAME fuse.dataloss
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/fuse/test_fuse_dataloss.sh
+                $<TARGET_FILE:ntfs-fuse>
+                $<TARGET_FILE:ntfs-chkdsk>
+    )
+    set_tests_properties(fuse.dataloss PROPERTIES LABELS "fuse;dataloss")
 
     add_test(NAME interop.ntfs3g
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/interop/test_interop.sh

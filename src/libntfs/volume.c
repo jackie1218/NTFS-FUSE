@@ -114,8 +114,12 @@ static ntfs_err_t write_mft_direct(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
             if (take > len - mwritten) {
                 take = len - mwritten;
             }
-            (void)ntfs_io_pwrite(vol->io, wcopy + mwritten, take,
+            err = ntfs_io_pwrite(vol->io, wcopy + mwritten, take,
                                  (uint64_t)lcn * clus_size + in_clus);
+            if (err != NTFS_OK) {
+                free(wcopy);
+                return err;
+            }
             mwritten += take;
         }
     }
@@ -460,7 +464,21 @@ ntfs_err_t ntfs_volume_open_io(ntfs_io_t *io, bool take_io_ownership,
                             volume_cleanup_partial(vol);
                             return NTFS_ERR_DIRTY_VOLUME;
                         }
-                        (void)load_volume_meta(vol);
+                        /* Reload $MFT runlist, mirror, and $Volume after log replay */
+                        ntfs_runlist_free(&vol->mft_runlist);
+                        ntfs_runlist_free(&vol->mftmirr_runlist);
+                        err = bootstrap_mft(vol);
+                        if (err == NTFS_OK) {
+                            err = ntfs_mft_sync_mirror(vol);
+                        }
+                        if (err == NTFS_OK) {
+                            err = load_volume_meta(vol);
+                        }
+                        if (err != NTFS_OK || vol->is_dirty) {
+                            vol->owns_io = false;
+                            volume_cleanup_partial(vol);
+                            return (err != NTFS_OK) ? err : NTFS_ERR_DIRTY_VOLUME;
+                        }
                     } else if (log_dirty || vol->is_dirty) {
                         vol->owns_io = false;
                         volume_cleanup_partial(vol);
@@ -486,6 +504,17 @@ ntfs_err_t ntfs_volume_open_io(ntfs_io_t *io, bool take_io_ownership,
 
     /* Non-fatal lookup of $Extend children ($ObjId, $Quota, $Reparse, $UsnJrnl) */
     (void)ntfs_extend_init(vol);
+
+    /* Mark $LogFile dirty on RW mount so unclean shutdown is always detected */
+    if (!vol->opts.read_only && vol->journal != NULL) {
+        err = ntfs_journal_mark_dirty(vol->journal);
+        if (err != NTFS_OK) {
+            vol->owns_io = false;
+            volume_cleanup_partial(vol);
+            return err;
+        }
+        (void)ntfs_extend_quota_mark_out_of_date(vol);
+    }
 
     *out_vol = vol;
     return NTFS_OK;
@@ -528,14 +557,15 @@ ntfs_err_t ntfs_volume_sync(ntfs_volume_t *vol) {
     pthread_rwlock_wrlock(&vol->vol_rwlock);
     ntfs_err_t err = NTFS_OK;
 
-    if (vol->mft_cache != NULL) {
+    /* Flush $Bitmap FIRST so allocated clusters are marked on disk before MFT/INDX */
+    if (vol->alloc != NULL) {
+        err = ntfs_alloc_flush(vol->alloc);
+    }
+    if (err == NTFS_OK && vol->mft_cache != NULL) {
         err = ntfs_mft_cache_flush_all(vol->mft_cache);
     }
     if (err == NTFS_OK && vol->indx_cache != NULL) {
         err = ntfs_indx_cache_flush_all(vol->indx_cache);
-    }
-    if (err == NTFS_OK && vol->alloc != NULL) {
-        err = ntfs_alloc_flush(vol->alloc);
     }
     if (err == NTFS_OK) {
         err = ntfs_mft_sync_mirror(vol);
@@ -608,6 +638,12 @@ ntfs_err_t ntfs_volume_close(ntfs_volume_t *vol) {
 
     ntfs_err_t err = NTFS_OK;
     if (!vol->opts.read_only) {
+        if (vol->alloc != NULL) {
+            ntfs_err_t e = ntfs_alloc_flush(vol->alloc);
+            if (err == NTFS_OK) {
+                err = e;
+            }
+        }
         if (vol->mft_cache != NULL) {
             ntfs_err_t e = ntfs_mft_cache_flush_all(vol->mft_cache);
             if (err == NTFS_OK) {
@@ -620,22 +656,14 @@ ntfs_err_t ntfs_volume_close(ntfs_volume_t *vol) {
                 err = e;
             }
         }
-        if (vol->alloc != NULL) {
-            ntfs_err_t e = ntfs_alloc_flush(vol->alloc);
+        {
+            ntfs_err_t e = ntfs_mft_sync_mirror(vol);
             if (err == NTFS_OK) {
                 err = e;
             }
         }
-        (void)ntfs_mft_sync_mirror(vol);
-        if (vol->journal != NULL) {
-            ntfs_err_t e = ntfs_journal_clean_unmount(vol->journal);
-            if (err == NTFS_OK) {
-                err = e;
-            }
-        }
-        if (err == NTFS_OK && (vol->vol_info.flags & NTFS_VOL_IS_DIRTY) != 0 &&
-            (vol->vol_info.flags & NTFS_VOL_CHKDSK_UNDERWAY) == 0) {
-            (void)ntfs_volume_mark_dirty(vol, false);
+        if (err == NTFS_OK && vol->journal != NULL) {
+            err = ntfs_journal_clean_unmount(vol->journal);
         }
         if (vol->io != NULL) {
             ntfs_err_t e = ntfs_io_sync(vol->io);

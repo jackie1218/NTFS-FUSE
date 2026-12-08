@@ -50,13 +50,21 @@ static void ntfs_stat_to_posix(const ntfs_volume_t *vol, const ntfs_stat_t *ns,
 
 static void fill_entry_param(const ntfs_fuse_ctx_t *ctx,
                              const ntfs_stat_t *ns,
+                             bool dir_case_sensitive,
                              struct fuse_entry_param *e) {
     memset(e, 0, sizeof(*e));
     e->ino           = ntfs_mft_to_ino(ns->mft_no);
     e->generation    = (uint64_t)ns->seq_no;
     e->attr_timeout  = ctx->opts.attr_timeout;
-    e->entry_timeout = ctx->opts.entry_timeout;
+    e->entry_timeout = dir_case_sensitive ? ctx->opts.entry_timeout : 0.0;
     ntfs_stat_to_posix(ctx->vol, ns, &e->attr);
+}
+
+static void reclaim_pending_cb(ntfs_mft_no_t mft_no, void *user) {
+    ntfs_volume_t *vol = (ntfs_volume_t *)user;
+    if (vol != NULL && !vol->opts.read_only) {
+        (void)ntfs_op_reclaim_inode(vol, mft_no);
+    }
 }
 
 /*
@@ -132,6 +140,9 @@ static void ntfs_ll_destroy(void *userdata) {
     if (ctx == NULL) {
         return;
     }
+    if (ctx->inodes_ready && ctx->vol != NULL) {
+        ntfs_inode_drain_pending_reclaim(&ctx->inodes, reclaim_pending_cb, ctx->vol);
+    }
     if (ctx->vol != NULL) {
         (void)ntfs_volume_sync(ctx->vol);
     }
@@ -154,16 +165,17 @@ static void ntfs_ll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) 
     memset(&st, 0, sizeof(st));
 
     ntfs_inode_rdlock(dir);
+    bool dir_cs = ntfs_op_dir_is_case_sensitive(ctx->vol, dir->mft_no);
     ntfs_err_t err = ntfs_op_lookup(ctx->vol, dir->mft_no, name, &child_mft, &st);
     ntfs_inode_unlock(dir);
     ntfs_inode_unpin(&ctx->inodes, dir);
 
     if (err == NTFS_ERR_NOENT) {
-        /* Negative entry caching */
+        /* Negative entry caching (disabled on case-insensitive dirs to prevent aliasing) */
         struct fuse_entry_param neg;
         memset(&neg, 0, sizeof(neg));
         neg.ino           = 0;
-        neg.entry_timeout = ctx->opts.negative_timeout;
+        neg.entry_timeout = dir_cs ? ctx->opts.negative_timeout : 0.0;
         fuse_reply_entry(req, &neg);
         return;
     }
@@ -181,7 +193,7 @@ static void ntfs_ll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) 
     ntfs_inode_update_meta(&ctx->inodes, child, st.size, st.mtime);
 
     struct fuse_entry_param e;
-    fill_entry_param(ctx, &st, &e);
+    fill_entry_param(ctx, &st, dir_cs, &e);
     if (fuse_reply_entry(req, &e) != 0) {
         ntfs_inode_forget(&ctx->inodes, e.ino, 1u);
     }
@@ -348,7 +360,8 @@ static void ntfs_ll_readlink(fuse_req_t req, fuse_ino_t ino) {
 }
 
 static void reply_new_child(fuse_req_t req, ntfs_fuse_ctx_t *ctx,
-                            ntfs_mft_no_t child_mft, const ntfs_stat_t *st) {
+                            ntfs_mft_no_t child_mft, const ntfs_stat_t *st,
+                            bool dir_case_sensitive) {
     ntfs_fuse_inode_t *child =
         ntfs_inode_lookup_or_create(&ctx->inodes, child_mft, st->seq_no, true);
     if (child == NULL) {
@@ -358,7 +371,7 @@ static void reply_new_child(fuse_req_t req, ntfs_fuse_ctx_t *ctx,
     ntfs_inode_update_meta(&ctx->inodes, child, st->size, st->mtime);
 
     struct fuse_entry_param e;
-    fill_entry_param(ctx, st, &e);
+    fill_entry_param(ctx, st, dir_case_sensitive, &e);
     if (fuse_reply_entry(req, &e) != 0) {
         ntfs_inode_forget(&ctx->inodes, e.ino, 1u);
     }
@@ -383,8 +396,12 @@ static void ntfs_ll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
     memset(&st, 0, sizeof(st));
 
     ntfs_inode_wrlock(dir);
+    bool dir_cs = ntfs_op_dir_is_case_sensitive(ctx->vol, dir->mft_no);
     ntfs_err_t err = ntfs_op_mknod(ctx->vol, dir->mft_no, name, mode, rdev,
                                    &child_mft, &st);
+    if (err == NTFS_OK) {
+        ntfs_inode_invalidate_meta(&ctx->inodes, dir);
+    }
     ntfs_inode_unlock(dir);
     ntfs_inode_unpin(&ctx->inodes, dir);
 
@@ -392,7 +409,7 @@ static void ntfs_ll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
         fuse_reply_err(req, ntfs_err_to_errno(err));
         return;
     }
-    reply_new_child(req, ctx, child_mft, &st);
+    reply_new_child(req, ctx, child_mft, &st, dir_cs);
 }
 
 static void ntfs_ll_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
@@ -413,8 +430,12 @@ static void ntfs_ll_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
     memset(&st, 0, sizeof(st));
 
     ntfs_inode_wrlock(dir);
+    bool dir_cs = ntfs_op_dir_is_case_sensitive(ctx->vol, dir->mft_no);
     ntfs_err_t err = ntfs_op_mkdir(ctx->vol, dir->mft_no, name, mode,
                                    &child_mft, &st);
+    if (err == NTFS_OK) {
+        ntfs_inode_invalidate_meta(&ctx->inodes, dir);
+    }
     ntfs_inode_unlock(dir);
     ntfs_inode_unpin(&ctx->inodes, dir);
 
@@ -422,89 +443,110 @@ static void ntfs_ll_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
         fuse_reply_err(req, ntfs_err_to_errno(err));
         return;
     }
-    reply_new_child(req, ctx, child_mft, &st);
+    reply_new_child(req, ctx, child_mft, &st, dir_cs);
+}
+
+static void do_remove_common(fuse_req_t req, fuse_ino_t parent, const char *name,
+                             bool is_rmdir) {
+    ntfs_fuse_ctx_t *ctx = req_ctx(req);
+    if (ctx->opts.ntfs.read_only) {
+        fuse_reply_err(req, EROFS);
+        return;
+    }
+    ntfs_fuse_inode_t *dir = resolve_inode(ctx, parent);
+    if (dir == NULL) {
+        fuse_reply_err(req, ENOENT);
+        return;
+    }
+
+    /* Deadlock-free locking: trywrlock fast path, ascending mft_no slow path */
+    ntfs_fuse_inode_t *locked[2] = { NULL, NULL };
+    size_t nlocked = 0u;
+    ntfs_fuse_inode_t *child = NULL;
+
+    for (;;) {
+        ntfs_inode_wrlock(dir);
+        ntfs_mft_no_t child_mft = 0;
+        ntfs_stat_t child_st;
+        memset(&child_st, 0, sizeof(child_st));
+        ntfs_err_t lerr = ntfs_op_lookup(ctx->vol, dir->mft_no, name,
+                                         &child_mft, &child_st);
+        if (lerr != NTFS_OK) {
+            locked[0] = dir;
+            nlocked = 1u;
+            child = NULL;
+            break;
+        }
+        child = ntfs_inode_get(&ctx->inodes, ntfs_mft_to_ino(child_mft));
+        if (child == NULL || child == dir) {
+            if (child == dir) {
+                ntfs_inode_unpin(&ctx->inodes, child);
+                child = NULL;
+            }
+            locked[0] = dir;
+            nlocked = 1u;
+            break;
+        }
+        if (pthread_rwlock_trywrlock(&child->rwlock) == 0) {
+            locked[0] = dir;
+            locked[1] = child;
+            nlocked = 2u;
+            break;
+        }
+        /* Slow path: unlock dir and re-lock {dir, child} in ascending mft_no order */
+        ntfs_inode_unlock(dir);
+        locked[0] = dir;
+        locked[1] = child;
+        nlocked = 2u;
+        ntfs_inode_wrlock_sorted(locked, nlocked);
+
+        ntfs_mft_no_t verify_mft = 0;
+        memset(&child_st, 0, sizeof(child_st));
+        ntfs_err_t verr = ntfs_op_lookup(ctx->vol, dir->mft_no, name,
+                                         &verify_mft, &child_st);
+        if (verr != NTFS_OK || verify_mft == child_mft) {
+            break;
+        }
+        ntfs_inode_unlock_sorted(locked, nlocked);
+        ntfs_inode_unpin(&ctx->inodes, child);
+        child = NULL;
+        nlocked = 0u;
+    }
+
+    bool defer = (child != NULL &&
+                  ntfs_inode_get_open_count(&ctx->inodes, child) > 0u);
+    ntfs_mft_no_t deferred_mft = 0;
+    ntfs_err_t err = is_rmdir
+        ? ntfs_op_rmdir_ex(ctx->vol, dir->mft_no, name, defer, &deferred_mft)
+        : ntfs_op_unlink_ex(ctx->vol, dir->mft_no, name, defer, &deferred_mft);
+
+    if (err == NTFS_OK) {
+        ntfs_inode_invalidate_meta(&ctx->inodes, dir);
+        if (child != NULL) {
+            ntfs_inode_invalidate_meta(&ctx->inodes, child);
+            if (deferred_mft != 0 && child->mft_no == deferred_mft) {
+                ntfs_inode_set_pending_reclaim(&ctx->inodes, child, true);
+            }
+        }
+    }
+
+    for (size_t i = nlocked; i > 0u; i--) {
+        ntfs_inode_unlock(locked[i - 1u]);
+    }
+    if (child != NULL) {
+        ntfs_inode_unpin(&ctx->inodes, child);
+    }
+    ntfs_inode_unpin(&ctx->inodes, dir);
+
+    fuse_reply_err(req, (err == NTFS_OK) ? 0 : ntfs_err_to_errno(err));
 }
 
 static void ntfs_ll_unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
-    ntfs_fuse_ctx_t *ctx = req_ctx(req);
-    if (ctx->opts.ntfs.read_only) {
-        fuse_reply_err(req, EROFS);
-        return;
-    }
-    ntfs_fuse_inode_t *dir = resolve_inode(ctx, parent);
-    if (dir == NULL) {
-        fuse_reply_err(req, ENOENT);
-        return;
-    }
-
-    /* Lock order: parent dir -> target child inode (if cached in inode table) */
-    ntfs_inode_wrlock(dir);
-    ntfs_fuse_inode_t *child = NULL;
-    ntfs_mft_no_t child_mft = 0;
-    ntfs_stat_t child_st;
-    memset(&child_st, 0, sizeof(child_st));
-    if (ntfs_op_lookup(ctx->vol, dir->mft_no, name, &child_mft, &child_st) == NTFS_OK) {
-        child = ntfs_inode_get(&ctx->inodes, ntfs_mft_to_ino(child_mft));
-        if (child != NULL && child != dir) {
-            ntfs_inode_wrlock(child);
-        } else if (child == dir) {
-            ntfs_inode_unpin(&ctx->inodes, child);
-            child = NULL;
-        }
-    }
-
-    ntfs_err_t err = ntfs_op_unlink(ctx->vol, dir->mft_no, name);
-
-    if (child != NULL) {
-        ntfs_inode_invalidate_meta(&ctx->inodes, child);
-        ntfs_inode_unlock(child);
-        ntfs_inode_unpin(&ctx->inodes, child);
-    }
-    ntfs_inode_unlock(dir);
-    ntfs_inode_unpin(&ctx->inodes, dir);
-
-    fuse_reply_err(req, (err == NTFS_OK) ? 0 : ntfs_err_to_errno(err));
+    do_remove_common(req, parent, name, false);
 }
 
 static void ntfs_ll_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
-    ntfs_fuse_ctx_t *ctx = req_ctx(req);
-    if (ctx->opts.ntfs.read_only) {
-        fuse_reply_err(req, EROFS);
-        return;
-    }
-    ntfs_fuse_inode_t *dir = resolve_inode(ctx, parent);
-    if (dir == NULL) {
-        fuse_reply_err(req, ENOENT);
-        return;
-    }
-
-    /* Lock order: parent dir -> target child dir (if cached in inode table) */
-    ntfs_inode_wrlock(dir);
-    ntfs_fuse_inode_t *child = NULL;
-    ntfs_mft_no_t child_mft = 0;
-    ntfs_stat_t child_st;
-    memset(&child_st, 0, sizeof(child_st));
-    if (ntfs_op_lookup(ctx->vol, dir->mft_no, name, &child_mft, &child_st) == NTFS_OK) {
-        child = ntfs_inode_get(&ctx->inodes, ntfs_mft_to_ino(child_mft));
-        if (child != NULL && child != dir) {
-            ntfs_inode_wrlock(child);
-        } else if (child == dir) {
-            ntfs_inode_unpin(&ctx->inodes, child);
-            child = NULL;
-        }
-    }
-
-    ntfs_err_t err = ntfs_op_rmdir(ctx->vol, dir->mft_no, name);
-
-    if (child != NULL) {
-        ntfs_inode_invalidate_meta(&ctx->inodes, child);
-        ntfs_inode_unlock(child);
-        ntfs_inode_unpin(&ctx->inodes, child);
-    }
-    ntfs_inode_unlock(dir);
-    ntfs_inode_unpin(&ctx->inodes, dir);
-
-    fuse_reply_err(req, (err == NTFS_OK) ? 0 : ntfs_err_to_errno(err));
+    do_remove_common(req, parent, name, true);
 }
 
 static void ntfs_ll_symlink(fuse_req_t req, const char *link,
@@ -525,8 +567,12 @@ static void ntfs_ll_symlink(fuse_req_t req, const char *link,
     memset(&st, 0, sizeof(st));
 
     ntfs_inode_wrlock(dir);
+    bool dir_cs = ntfs_op_dir_is_case_sensitive(ctx->vol, dir->mft_no);
     ntfs_err_t err = ntfs_op_symlink(ctx->vol, dir->mft_no, name, link,
                                      &child_mft, &st);
+    if (err == NTFS_OK) {
+        ntfs_inode_invalidate_meta(&ctx->inodes, dir);
+    }
     ntfs_inode_unlock(dir);
     ntfs_inode_unpin(&ctx->inodes, dir);
 
@@ -534,7 +580,7 @@ static void ntfs_ll_symlink(fuse_req_t req, const char *link,
         fuse_reply_err(req, ntfs_err_to_errno(err));
         return;
     }
-    reply_new_child(req, ctx, child_mft, &st);
+    reply_new_child(req, ctx, child_mft, &st, dir_cs);
 }
 
 static void ntfs_ll_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
@@ -571,53 +617,138 @@ static void ntfs_ll_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
         return;
     }
 
-    /* Deadlock-free ordered locking of parent directories, then src/dst children */
-    ntfs_inode_wrlock_pair(old_dir, new_dir);
-
+    /* Deadlock-free locking: trywrlock fast path, ascending mft_no slow path */
+    ntfs_fuse_inode_t *locked[4] = { NULL, NULL, NULL, NULL };
+    size_t nlocked = 0u;
     ntfs_fuse_inode_t *src_child = NULL;
     ntfs_fuse_inode_t *dst_child = NULL;
-    ntfs_mft_no_t tmp_mft = 0;
-    ntfs_stat_t tmp_st;
-    memset(&tmp_st, 0, sizeof(tmp_st));
-    if (ntfs_op_lookup(ctx->vol, old_dir->mft_no, name, &tmp_mft, &tmp_st) == NTFS_OK) {
-        ntfs_fuse_inode_t *c = ntfs_inode_get(&ctx->inodes, ntfs_mft_to_ino(tmp_mft));
-        if (c != NULL && c != old_dir && c != new_dir) {
-            src_child = c;
-        } else if (c != NULL) {
-            ntfs_inode_unpin(&ctx->inodes, c);
+
+    for (;;) {
+        ntfs_inode_wrlock_pair(old_dir, new_dir);
+
+        ntfs_mft_no_t src_mft = 0;
+        ntfs_mft_no_t dst_mft = 0;
+        bool has_src = false;
+        bool has_dst = false;
+        ntfs_stat_t tmp_st;
+
+        memset(&tmp_st, 0, sizeof(tmp_st));
+        if (ntfs_op_lookup(ctx->vol, old_dir->mft_no, name, &src_mft, &tmp_st) == NTFS_OK) {
+            has_src = true;
+            ntfs_fuse_inode_t *c = ntfs_inode_get(&ctx->inodes, ntfs_mft_to_ino(src_mft));
+            if (c != NULL && c != old_dir && c != new_dir) {
+                src_child = c;
+            } else if (c != NULL) {
+                ntfs_inode_unpin(&ctx->inodes, c);
+            }
+        }
+        memset(&tmp_st, 0, sizeof(tmp_st));
+        if (ntfs_op_lookup(ctx->vol, new_dir->mft_no, newname, &dst_mft, &tmp_st) == NTFS_OK) {
+            has_dst = true;
+            ntfs_fuse_inode_t *c = ntfs_inode_get(&ctx->inodes, ntfs_mft_to_ino(dst_mft));
+            if (c != NULL && c != old_dir && c != new_dir && c != src_child) {
+                dst_child = c;
+            } else if (c != NULL) {
+                ntfs_inode_unpin(&ctx->inodes, c);
+            }
+        }
+
+        /* Fast path: trywrlock children while holding parent pair */
+        bool got_src = (src_child == NULL);
+        bool got_dst = (dst_child == NULL);
+        if (src_child != NULL && pthread_rwlock_trywrlock(&src_child->rwlock) == 0) {
+            got_src = true;
+        }
+        if (got_src && dst_child != NULL &&
+            pthread_rwlock_trywrlock(&dst_child->rwlock) == 0) {
+            got_dst = true;
+        }
+        if (got_src && got_dst) {
+            nlocked = 0u;
+            locked[nlocked++] = old_dir;
+            if (new_dir != old_dir) {
+                locked[nlocked++] = new_dir;
+            }
+            if (src_child != NULL) {
+                locked[nlocked++] = src_child;
+            }
+            if (dst_child != NULL) {
+                locked[nlocked++] = dst_child;
+            }
+            break;
+        }
+
+        /* Slow path: release all and lock unique set in ascending mft_no order */
+        if (got_src && src_child != NULL) {
+            ntfs_inode_unlock(src_child);
+        }
+        ntfs_inode_unlock_pair(old_dir, new_dir);
+
+        nlocked = 0u;
+        locked[nlocked++] = old_dir;
+        if (new_dir != old_dir) {
+            locked[nlocked++] = new_dir;
+        }
+        if (src_child != NULL) {
+            locked[nlocked++] = src_child;
+        }
+        if (dst_child != NULL) {
+            locked[nlocked++] = dst_child;
+        }
+        ntfs_inode_wrlock_sorted(locked, nlocked);
+
+        /* Re-verify lookups under the sorted lock set */
+        ntfs_mft_no_t v_src = 0;
+        ntfs_mft_no_t v_dst = 0;
+        memset(&tmp_st, 0, sizeof(tmp_st));
+        bool v_has_src = (ntfs_op_lookup(ctx->vol, old_dir->mft_no, name,
+                                         &v_src, &tmp_st) == NTFS_OK);
+        memset(&tmp_st, 0, sizeof(tmp_st));
+        bool v_has_dst = (ntfs_op_lookup(ctx->vol, new_dir->mft_no, newname,
+                                         &v_dst, &tmp_st) == NTFS_OK);
+        bool src_ok = (!v_has_src || (has_src && v_src == src_mft));
+        bool dst_ok = (!v_has_dst || (has_dst && v_dst == dst_mft));
+        if (src_ok && dst_ok) {
+            break;
+        }
+
+        ntfs_inode_unlock_sorted(locked, nlocked);
+        if (dst_child != NULL) {
+            ntfs_inode_unpin(&ctx->inodes, dst_child);
+            dst_child = NULL;
+        }
+        if (src_child != NULL) {
+            ntfs_inode_unpin(&ctx->inodes, src_child);
+            src_child = NULL;
+        }
+        nlocked = 0u;
+    }
+
+    bool defer_dst = (dst_child != NULL &&
+                      ntfs_inode_get_open_count(&ctx->inodes, dst_child) > 0u);
+    ntfs_mft_no_t deferred_mft = 0;
+    ntfs_err_t err = ntfs_op_rename_ex(ctx->vol, old_dir->mft_no, name,
+                                       new_dir->mft_no, newname, (uint32_t)flags,
+                                       defer_dst, &deferred_mft);
+
+    if (err == NTFS_OK) {
+        ntfs_inode_invalidate_meta(&ctx->inodes, old_dir);
+        if (new_dir != old_dir) {
+            ntfs_inode_invalidate_meta(&ctx->inodes, new_dir);
+        }
+        if (src_child != NULL) {
+            ntfs_inode_invalidate_meta(&ctx->inodes, src_child);
+        }
+        if (dst_child != NULL) {
+            ntfs_inode_invalidate_meta(&ctx->inodes, dst_child);
+            if (deferred_mft != 0 && dst_child->mft_no == deferred_mft) {
+                ntfs_inode_set_pending_reclaim(&ctx->inodes, dst_child, true);
+            }
         }
     }
-    memset(&tmp_st, 0, sizeof(tmp_st));
-    if (ntfs_op_lookup(ctx->vol, new_dir->mft_no, newname, &tmp_mft, &tmp_st) == NTFS_OK) {
-        ntfs_fuse_inode_t *c = ntfs_inode_get(&ctx->inodes, ntfs_mft_to_ino(tmp_mft));
-        if (c != NULL && c != old_dir && c != new_dir && c != src_child) {
-            dst_child = c;
-        } else if (c != NULL) {
-            ntfs_inode_unpin(&ctx->inodes, c);
-        }
-    }
 
-    if (src_child != NULL && dst_child != NULL) {
-        ntfs_inode_wrlock_pair(src_child, dst_child);
-    } else if (src_child != NULL) {
-        ntfs_inode_wrlock(src_child);
-    } else if (dst_child != NULL) {
-        ntfs_inode_wrlock(dst_child);
-    }
-
-    ntfs_err_t err = ntfs_op_rename(ctx->vol, old_dir->mft_no, name,
-                                    new_dir->mft_no, newname, (uint32_t)flags);
-
-    if (src_child != NULL && dst_child != NULL) {
-        ntfs_inode_invalidate_meta(&ctx->inodes, src_child);
-        ntfs_inode_invalidate_meta(&ctx->inodes, dst_child);
-        ntfs_inode_unlock_pair(src_child, dst_child);
-    } else if (src_child != NULL) {
-        ntfs_inode_invalidate_meta(&ctx->inodes, src_child);
-        ntfs_inode_unlock(src_child);
-    } else if (dst_child != NULL) {
-        ntfs_inode_invalidate_meta(&ctx->inodes, dst_child);
-        ntfs_inode_unlock(dst_child);
+    for (size_t i = nlocked; i > 0u; i--) {
+        ntfs_inode_unlock(locked[i - 1u]);
     }
     if (dst_child != NULL) {
         ntfs_inode_unpin(&ctx->inodes, dst_child);
@@ -625,8 +756,6 @@ static void ntfs_ll_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
     if (src_child != NULL) {
         ntfs_inode_unpin(&ctx->inodes, src_child);
     }
-
-    ntfs_inode_unlock_pair(old_dir, new_dir);
 
     if (new_dir != old_dir) {
         ntfs_inode_unpin(&ctx->inodes, new_dir);
@@ -660,8 +789,14 @@ static void ntfs_ll_link(fuse_req_t req, fuse_ino_t ino,
 
     /* Deadlock-free ordered locking (handles even invalid link(dir_a, dir_b)) */
     ntfs_inode_wrlock_pair(dir, target);
+    bool dir_cs = ntfs_op_dir_is_case_sensitive(ctx->vol, dir->mft_no);
     ntfs_err_t err = ntfs_op_link(ctx->vol, target->mft_no, dir->mft_no,
                                   newname, &st);
+    if (err == NTFS_OK) {
+        ntfs_inode_invalidate_meta(&ctx->inodes, dir);
+        /* If an open-unlinked inode was re-linked, cancel deferred reclaim */
+        ntfs_inode_set_pending_reclaim(&ctx->inodes, target, false);
+    }
     ntfs_inode_unlock_pair(dir, target);
 
     ntfs_inode_unpin(&ctx->inodes, target);
@@ -671,7 +806,7 @@ static void ntfs_ll_link(fuse_req_t req, fuse_ino_t ino,
         fuse_reply_err(req, ntfs_err_to_errno(err));
         return;
     }
-    reply_new_child(req, ctx, st.mft_no, &st);
+    reply_new_child(req, ctx, st.mft_no, &st, dir_cs);
 }
 
 /* ==========================================================================
@@ -712,23 +847,18 @@ static void ntfs_ll_open(fuse_req_t req, fuse_ino_t ino,
         }
         ntfs_inode_invalidate_meta(&ctx->inodes, inode);
     }
+    ntfs_fh_t *fh = NULL;
     if (err == NTFS_OK) {
         bool allow_keep = ((fi->flags & (O_TRUNC | O_DIRECT)) == 0);
         keep_cache = ntfs_inode_check_and_update_meta(&ctx->inodes, inode,
                                                       ns.size, ns.mtime,
                                                       allow_keep);
+        /* Increment open_count BEFORE releasing inode lock to close TOCTOU with unlink */
+        err = ntfs_fh_open(&ctx->fhs, &ctx->inodes, inode, fi->flags, false, &fh);
     }
     ntfs_inode_unlock(inode);
-
-    if (err != NTFS_OK) {
-        ntfs_inode_unpin(&ctx->inodes, inode);
-        fuse_reply_err(req, ntfs_err_to_errno(err));
-        return;
-    }
-
-    ntfs_fh_t *fh = NULL;
-    err = ntfs_fh_open(&ctx->fhs, &ctx->inodes, inode, fi->flags, false, &fh);
     ntfs_inode_unpin(&ctx->inodes, inode);
+
     if (err != NTFS_OK) {
         fuse_reply_err(req, ntfs_err_to_errno(err));
         return;
@@ -766,19 +896,23 @@ static void ntfs_ll_create(fuse_req_t req, fuse_ino_t parent, const char *name,
     memset(&st, 0, sizeof(st));
 
     ntfs_inode_wrlock(dir);
+    bool dir_cs = ntfs_op_dir_is_case_sensitive(ctx->vol, dir->mft_no);
     ntfs_err_t err = ntfs_op_create(ctx->vol, dir->mft_no, name, mode,
                                     &child_mft, &st);
-    ntfs_inode_unlock(dir);
-    ntfs_inode_unpin(&ctx->inodes, dir);
-
     if (err != NTFS_OK) {
+        ntfs_inode_unlock(dir);
+        ntfs_inode_unpin(&ctx->inodes, dir);
         fuse_reply_err(req, ntfs_err_to_errno(err));
         return;
     }
+    ntfs_inode_invalidate_meta(&ctx->inodes, dir);
 
+    /* Register inode and increment open_count while dir is still locked */
     ntfs_fuse_inode_t *child =
         ntfs_inode_lookup_or_create(&ctx->inodes, child_mft, st.seq_no, true);
     if (child == NULL) {
+        ntfs_inode_unlock(dir);
+        ntfs_inode_unpin(&ctx->inodes, dir);
         fuse_reply_err(req, ENOMEM);
         return;
     }
@@ -786,6 +920,9 @@ static void ntfs_ll_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 
     ntfs_fh_t *fh = NULL;
     err = ntfs_fh_open(&ctx->fhs, &ctx->inodes, child, fi->flags, false, &fh);
+    ntfs_inode_unlock(dir);
+    ntfs_inode_unpin(&ctx->inodes, dir);
+
     if (err != NTFS_OK) {
         ntfs_inode_forget(&ctx->inodes, child->ino, 1u);
         ntfs_inode_unpin(&ctx->inodes, child);
@@ -797,7 +934,7 @@ static void ntfs_ll_create(fuse_req_t req, fuse_ino_t parent, const char *name,
     fi->keep_cache = 0u;
 
     struct fuse_entry_param e;
-    fill_entry_param(ctx, &st, &e);
+    fill_entry_param(ctx, &st, dir_cs, &e);
     if (fuse_reply_create(req, &e, fi) != 0) {
         ntfs_fh_close(&ctx->fhs, &ctx->inodes, fh->fh_id);
         ntfs_inode_forget(&ctx->inodes, e.ino, 1u);
@@ -1014,14 +1151,30 @@ static void ntfs_ll_flush(fuse_req_t req, fuse_ino_t ino,
     fuse_reply_err(req, (err == NTFS_OK) ? 0 : ntfs_err_to_errno(err));
 }
 
-static void ntfs_ll_release(fuse_req_t req, fuse_ino_t ino,
-                            struct fuse_file_info *fi) {
-    NTFS_UNUSED(ino);
+static void do_release_common(fuse_req_t req, fuse_ino_t ino,
+                              struct fuse_file_info *fi) {
     ntfs_fuse_ctx_t *ctx = req_ctx(req);
+    ntfs_fuse_inode_t *inode = ntfs_inode_get(&ctx->inodes, ino);
     if (fi != NULL && fi->fh != 0) {
         ntfs_fh_close(&ctx->fhs, &ctx->inodes, fi->fh);
     }
+    if (inode != NULL) {
+        ntfs_inode_wrlock(inode);
+        if (ntfs_inode_take_reclaim_if_closed(&ctx->inodes, inode)) {
+            if (!ctx->opts.ntfs.read_only) {
+                (void)ntfs_op_reclaim_inode(ctx->vol, inode->mft_no);
+            }
+            ntfs_inode_invalidate_meta(&ctx->inodes, inode);
+        }
+        ntfs_inode_unlock(inode);
+        ntfs_inode_unpin(&ctx->inodes, inode);
+    }
     fuse_reply_err(req, 0);
+}
+
+static void ntfs_ll_release(fuse_req_t req, fuse_ino_t ino,
+                            struct fuse_file_info *fi) {
+    do_release_common(req, ino, fi);
 }
 
 static void ntfs_ll_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
@@ -1171,32 +1324,31 @@ static void ntfs_ll_opendir(fuse_req_t req, fuse_ino_t ino,
 
     ntfs_stat_t ns;
     memset(&ns, 0, sizeof(ns));
+    ntfs_fh_t *fh = NULL;
+    bool keep_cache = false;
+
     ntfs_inode_rdlock(dir);
     ntfs_err_t err = ntfs_op_getattr(ctx->vol, dir->mft_no, &ns);
+    if (err == NTFS_OK && !S_ISDIR(ns.mode)) {
+        err = NTFS_ERR_NOTDIR;
+    }
+    if (err == NTFS_OK) {
+        keep_cache = ntfs_inode_check_and_update_meta(&ctx->inodes, dir,
+                                                      ns.size, ns.mtime, true);
+        /* Increment open_count BEFORE releasing dir lock to close TOCTOU with rmdir */
+        err = ntfs_fh_open(&ctx->fhs, &ctx->inodes, dir, fi->flags, true, &fh);
+    }
     ntfs_inode_unlock(dir);
-
-    if (err != NTFS_OK) {
-        ntfs_inode_unpin(&ctx->inodes, dir);
-        fuse_reply_err(req, ntfs_err_to_errno(err));
-        return;
-    }
-    if (!S_ISDIR(ns.mode)) {
-        ntfs_inode_unpin(&ctx->inodes, dir);
-        fuse_reply_err(req, ENOTDIR);
-        return;
-    }
-
-    ntfs_fh_t *fh = NULL;
-    err = ntfs_fh_open(&ctx->fhs, &ctx->inodes, dir, fi->flags, true, &fh);
     ntfs_inode_unpin(&ctx->inodes, dir);
+
     if (err != NTFS_OK) {
         fuse_reply_err(req, ntfs_err_to_errno(err));
         return;
     }
 
     fi->fh = fh->fh_id;
-    fi->cache_readdir = 1u;
-    fi->keep_cache = 1u;
+    fi->cache_readdir = keep_cache ? 1u : 0u;
+    fi->keep_cache = keep_cache ? 1u : 0u;
     if (fuse_reply_open(req, fi) != 0) {
         ntfs_fh_close(&ctx->fhs, &ctx->inodes, fh->fh_id);
     }
@@ -1211,6 +1363,7 @@ typedef struct readdir_buf_ctx {
     size_t           cap;
     size_t           used;
     bool             plus;
+    bool             dir_cs;
     fuse_ino_t       inline_inos[NTFS_READDIR_INLINE_INOS];
     fuse_ino_t      *extra_inos;
     size_t           extra_cap;
@@ -1315,7 +1468,7 @@ static bool readdir_emit_cb(const char *name_utf8, ntfs_mft_no_t mft_no,
         eff_st = &local_st;
     }
 
-    fill_entry_param(r->fctx, eff_st, &e);
+    fill_entry_param(r->fctx, eff_st, r->dir_cs, &e);
     ntfs_fuse_inode_t *child =
         ntfs_inode_lookup_or_create(&r->fctx->inodes, mft_no, eff_st->seq_no, true);
     if (child == NULL) {
@@ -1378,6 +1531,7 @@ static void do_readdir_common(fuse_req_t req, fuse_ino_t ino, size_t size,
     rctx.plus = plus;
 
     ntfs_inode_rdlock(dir);
+    rctx.dir_cs = ntfs_op_dir_is_case_sensitive(ctx->vol, dir->mft_no);
     ntfs_err_t err = ntfs_op_readdir(ctx->vol, dir->mft_no, (uint64_t)off,
                                      plus, readdir_emit_cb, &rctx);
     ntfs_inode_unlock(dir);
@@ -1416,12 +1570,7 @@ static void ntfs_ll_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size,
 
 static void ntfs_ll_releasedir(fuse_req_t req, fuse_ino_t ino,
                                struct fuse_file_info *fi) {
-    NTFS_UNUSED(ino);
-    ntfs_fuse_ctx_t *ctx = req_ctx(req);
-    if (fi != NULL && fi->fh != 0) {
-        ntfs_fh_close(&ctx->fhs, &ctx->inodes, fi->fh);
-    }
-    fuse_reply_err(req, 0);
+    do_release_common(req, ino, fi);
 }
 
 static void ntfs_ll_fsyncdir(fuse_req_t req, fuse_ino_t ino, int datasync,

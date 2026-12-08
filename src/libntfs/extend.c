@@ -356,6 +356,48 @@ ntfs_err_t ntfs_usn_append_v2(ntfs_volume_t *vol, ntfs_mft_ref_t file_ref,
     err = ntfs_attr_pwrite(&j_attr, rec, rec_len, usn, &nw);
     free(rec);
     ntfs_attr_close(&j_attr);
+
+    /* Enforce $Max (maximum_size + allocation_delta): advance lowest_valid_usn when exceeded */
+    if (err == NTFS_OK) {
+        ntfs_usn_max_t max_info;
+        if (ntfs_usn_read_max(vol, &max_info) == NTFS_OK && max_info.maximum_size > 0u) {
+            uint64_t new_end = usn + rec_len;
+            uint64_t limit   = 0;
+            if (!ntfs_add_u64(max_info.maximum_size, max_info.allocation_delta, &limit)) {
+                limit = UINT64_MAX;
+            }
+            if (new_end > max_info.lowest_valid_usn &&
+                (new_end - max_info.lowest_valid_usn) > limit) {
+                uint64_t delta = (max_info.allocation_delta > 0u)
+                                     ? max_info.allocation_delta
+                                     : (max_info.maximum_size / 4u);
+                if (delta < NTFS_USN_PAGE_SIZE) {
+                    delta = NTFS_USN_PAGE_SIZE;
+                }
+                uint64_t new_lowest = 0;
+                if (!ntfs_add_u64(max_info.lowest_valid_usn, delta, &new_lowest) ||
+                    new_lowest > usn) {
+                    new_lowest = usn;
+                }
+                uint32_t bpc = vol->boot.bytes_per_cluster;
+                if (bpc > 0u) {
+                    new_lowest = (new_lowest / bpc) * bpc;
+                }
+                if (new_lowest > max_info.lowest_valid_usn) {
+                    ntfs_attr_handle_t max_h;
+                    if (ntfs_attr_open(vol, vol->extend_usnjrnl_mft, NTFS_AT_DATA,
+                                       NTFS_STR_MAX, 4u, &max_h) == NTFS_OK) {
+                        uint8_t low_buf[8];
+                        ntfs_put_le64(low_buf, new_lowest);
+                        size_t mnw = 0;
+                        (void)ntfs_attr_pwrite(&max_h, low_buf, sizeof(low_buf), 0x18u, &mnw);
+                        ntfs_attr_close(&max_h);
+                    }
+                }
+            }
+        }
+    }
+
     pthread_mutex_unlock(&vol->extend_lock);
 
     if (err == NTFS_OK && out_usn) {

@@ -439,6 +439,29 @@ static ntfs_err_t set_mft_bitmap_bit(ntfs_attr_handle_t *bmp_attr,
     return ntfs_attr_pwrite(bmp_attr, &b, 1u, byte_off, &nwritten);
 }
 
+/*
+ * Per-thread re-entrancy guard for vol->mft_alloc_lock: prevents self-deadlock
+ * when $MFT:$BITMAP pwrite spills MFT #0 and calls ntfs_mft_alloc_record or
+ * ntfs_mft_free_record on the same thread.
+ */
+static _Thread_local unsigned g_mft_alloc_lock_depth = 0u;
+
+static void mft_alloc_lock_enter(ntfs_volume_t *vol) {
+    if (g_mft_alloc_lock_depth == 0u) {
+        pthread_mutex_lock(&vol->mft_alloc_lock);
+    }
+    g_mft_alloc_lock_depth++;
+}
+
+static void mft_alloc_lock_leave(ntfs_volume_t *vol) {
+    if (g_mft_alloc_lock_depth > 0u) {
+        g_mft_alloc_lock_depth--;
+        if (g_mft_alloc_lock_depth == 0u) {
+            pthread_mutex_unlock(&vol->mft_alloc_lock);
+        }
+    }
+}
+
 ntfs_err_t ntfs_mft_alloc_record(ntfs_volume_t *vol, uint16_t flags,
                                  ntfs_mft_ref_t base_ref,
                                  ntfs_mft_no_t *out_no, uint16_t *out_seq,
@@ -450,12 +473,12 @@ ntfs_err_t ntfs_mft_alloc_record(ntfs_volume_t *vol, uint16_t flags,
         return NTFS_ERR_ROFS;
     }
 
-    pthread_mutex_lock(&vol->mft_alloc_lock);
+    mft_alloc_lock_enter(vol);
 
     ntfs_attr_handle_t bmp;
     ntfs_err_t err = ntfs_attr_open(vol, NTFS_MFT_MFT, NTFS_AT_BITMAP, NULL, 0u, &bmp);
     if (err != NTFS_OK) {
-        pthread_mutex_unlock(&vol->mft_alloc_lock);
+        mft_alloc_lock_leave(vol);
         return err;
     }
 
@@ -465,12 +488,12 @@ ntfs_err_t ntfs_mft_alloc_record(ntfs_volume_t *vol, uint16_t flags,
         ntfs_attr_close(&bmp);
         err = ntfs_mft_expand(vol, 16u);
         if (err != NTFS_OK) {
-            pthread_mutex_unlock(&vol->mft_alloc_lock);
+            mft_alloc_lock_leave(vol);
             return err;
         }
         err = ntfs_attr_open(vol, NTFS_MFT_MFT, NTFS_AT_BITMAP, NULL, 0u, &bmp);
         if (err != NTFS_OK) {
-            pthread_mutex_unlock(&vol->mft_alloc_lock);
+            mft_alloc_lock_leave(vol);
             return err;
         }
         err = find_free_mft_bit(&bmp, vol->mft_record_count, &mft_no);
@@ -478,14 +501,14 @@ ntfs_err_t ntfs_mft_alloc_record(ntfs_volume_t *vol, uint16_t flags,
 
     if (err != NTFS_OK) {
         ntfs_attr_close(&bmp);
-        pthread_mutex_unlock(&vol->mft_alloc_lock);
+        mft_alloc_lock_leave(vol);
         return err;
     }
 
     err = set_mft_bitmap_bit(&bmp, mft_no, true);
     ntfs_attr_close(&bmp);
     if (err != NTFS_OK) {
-        pthread_mutex_unlock(&vol->mft_alloc_lock);
+        mft_alloc_lock_leave(vol);
         return err;
     }
 
@@ -496,7 +519,7 @@ ntfs_err_t ntfs_mft_alloc_record(ntfs_volume_t *vol, uint16_t flags,
             (void)set_mft_bitmap_bit(&bmp, mft_no, false);
             ntfs_attr_close(&bmp);
         }
-        pthread_mutex_unlock(&vol->mft_alloc_lock);
+        mft_alloc_lock_leave(vol);
         return NTFS_ERR_NOMEM;
     }
 
@@ -532,7 +555,7 @@ ntfs_err_t ntfs_mft_alloc_record(ntfs_volume_t *vol, uint16_t flags,
     }
 
     free(rec);
-    pthread_mutex_unlock(&vol->mft_alloc_lock);
+    mft_alloc_lock_leave(vol);
     return err;
 }
 
@@ -544,12 +567,12 @@ ntfs_err_t ntfs_mft_free_record(ntfs_volume_t *vol, ntfs_mft_no_t mft_no) {
         return NTFS_ERR_ROFS;
     }
 
-    pthread_mutex_lock(&vol->mft_alloc_lock);
+    mft_alloc_lock_enter(vol);
 
     uint32_t frs_size = vol->boot.mft_record_size;
     uint8_t *rec = (uint8_t *)malloc(frs_size);
     if (rec == NULL) {
-        pthread_mutex_unlock(&vol->mft_alloc_lock);
+        mft_alloc_lock_leave(vol);
         return NTFS_ERR_NOMEM;
     }
 
@@ -581,7 +604,7 @@ ntfs_err_t ntfs_mft_free_record(ntfs_volume_t *vol, ntfs_mft_no_t mft_no) {
         }
     }
 
-    pthread_mutex_unlock(&vol->mft_alloc_lock);
+    mft_alloc_lock_leave(vol);
     return err;
 }
 

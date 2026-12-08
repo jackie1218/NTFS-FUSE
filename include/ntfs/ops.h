@@ -92,13 +92,39 @@ ntfs_err_t ntfs_op_mknod(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
 ntfs_err_t ntfs_op_unlink(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                           const char *name_utf8);
 
+/*
+ * Deferred-reclaim unlink/rmdir/rename for open-unlinked POSIX semantics:
+ * When defer_reclaim is true and link_count drops to 0, the directory entry
+ * and $FILE_NAME are removed and *out_deferred_mft receives the MFT number,
+ * but the MFT record & clusters stay alive until ntfs_op_reclaim_inode().
+ */
+ntfs_err_t ntfs_op_unlink_ex(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
+                             const char *name_utf8, bool defer_reclaim,
+                             ntfs_mft_no_t *out_deferred_mft);
+
 ntfs_err_t ntfs_op_rmdir(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                          const char *name_utf8);
+
+ntfs_err_t ntfs_op_rmdir_ex(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
+                            const char *name_utf8, bool defer_reclaim,
+                            ntfs_mft_no_t *out_deferred_mft);
 
 ntfs_err_t ntfs_op_rename(ntfs_volume_t *vol,
                           ntfs_mft_no_t old_dir, const char *old_name,
                           ntfs_mft_no_t new_dir, const char *new_name,
                           uint32_t flags);
+
+ntfs_err_t ntfs_op_rename_ex(ntfs_volume_t *vol,
+                             ntfs_mft_no_t old_dir, const char *old_name,
+                             ntfs_mft_no_t new_dir, const char *new_name,
+                             uint32_t flags, bool defer_reclaim_dst,
+                             ntfs_mft_no_t *out_deferred_mft);
+
+/* Reclaim clusters, extension FRSs, reparse/objid entries, and base FRS of a deferred unlinked inode. */
+ntfs_err_t ntfs_op_reclaim_inode(ntfs_volume_t *vol, ntfs_mft_no_t mft_no);
+
+/* Returns true iff lookups in dir_mft_no are case-sensitive under current mount opts & dir flags. */
+bool       ntfs_op_dir_is_case_sensitive(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no);
 
 ntfs_err_t ntfs_op_link(ntfs_volume_t *vol, ntfs_mft_no_t target_mft_no,
                         ntfs_mft_no_t new_dir, const char *new_name,

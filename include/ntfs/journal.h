@@ -123,8 +123,20 @@ ntfs_err_t ntfs_journal_log_op(ntfs_journal_t *j, ntfs_txn_id_t txn,
                                const void *redo_data, uint16_t redo_len,
                                const void *undo_data, uint16_t undo_len,
                                ntfs_lsn_t *out_lsn);
+ntfs_err_t ntfs_journal_log_op_ex(ntfs_journal_t *j, ntfs_txn_id_t txn,
+                                  ntfs_log_op_t redo_op, ntfs_log_op_t undo_op,
+                                  ntfs_mft_no_t target_mft, ntfs_vcn_t target_vcn,
+                                  const ntfs_lcn_t *lcns, uint16_t lcn_count,
+                                  uint16_t cluster_block_off, uint16_t target_block_size,
+                                  uint16_t record_off, uint16_t attr_off,
+                                  const void *redo_data, uint16_t redo_len,
+                                  const void *undo_data, uint16_t undo_len,
+                                  ntfs_lsn_t *out_lsn);
 ntfs_err_t ntfs_journal_txn_commit(ntfs_journal_t *j, ntfs_txn_id_t txn);
 ntfs_err_t ntfs_journal_txn_abort(ntfs_journal_t *j, ntfs_txn_id_t txn);
+
+/* Mark $LogFile RSTR dirty (clear RESTART_VOLUME_IS_CLEAN) and sync on RW mount. */
+ntfs_err_t ntfs_journal_mark_dirty(ntfs_journal_t *j);
 
 /* Flush $LogFile up to at least target_lsn (WAL durability barrier). */
 ntfs_err_t ntfs_journal_flush_to_lsn(ntfs_journal_t *j, ntfs_lsn_t target_lsn);

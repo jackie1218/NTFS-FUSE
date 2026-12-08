@@ -208,10 +208,16 @@ static void sync_sii_and_sdh_indexes(chkdsk_ctx_t *ctx, const sds_table_t *tbl) 
                                (unsigned)h->security_id);
         }
 
-        /* Verify $SDH (collation 0x12, 8-byte key = (hash, security_id)) */
+        /* Verify $SDH (collation 0x12, 8-byte key = (hash, security_id), 24-byte data = 20B hdr + "II\0\0") */
         uint8_t sdh_key[8];
         ntfs_put_le32(sdh_key + 0, h->hash);
         ntfs_put_le32(sdh_key + 4, h->security_id);
+        uint8_t sdh_data[24];
+        memcpy(sdh_data, expected_data, 20u);
+        sdh_data[20] = 'I';
+        sdh_data[21] = 'I';
+        sdh_data[22] = 0u;
+        sdh_data[23] = 0u;
         got_len = 0;
         err = ntfs_view_index_lookup(ctx->vol, NTFS_MFT_SECURE,
                                      k_sdh_utf16le, 4u,
@@ -225,7 +231,7 @@ static void sync_sii_and_sdh_indexes(chkdsk_ctx_t *ctx, const sds_table_t *tbl) 
                                              NTFS_COLLATION_NTOFS_SECURITY_HASH, sdh_key, sizeof(sdh_key));
                 if (ntfs_view_index_insert(ctx->vol, NTFS_MFT_SECURE, k_sdh_utf16le, 4u,
                                            NTFS_COLLATION_NTOFS_SECURITY_HASH, sdh_key, sizeof(sdh_key),
-                                           expected_data, sizeof(expected_data)) == NTFS_OK) {
+                                           sdh_data, sizeof(sdh_data)) == NTFS_OK) {
                     fixed = true;
                     ctx->stat_sd_repaired++;
                 }
@@ -312,10 +318,13 @@ ntfs_err_t chkdsk_stage3(chkdsk_ctx_t *ctx) {
                                (unsigned long long)p);
         }
 
-        if (m_bad > 0 || m_tail_dirty) {
+        size_t chosen_bad = (chosen == master) ? m_bad : r_bad;
+        bool chosen_tail_dirty = (chosen == master) ? m_tail_dirty : r_tail_dirty;
+        if (chosen_bad > 0 || chosen_tail_dirty) {
             need_rewrite_sds = true;
         }
-        (void)parse_sds_page(chosen, m_off, &tbl, &m_tail_dirty);
+        bool tmp_tail = false;
+        (void)parse_sds_page(chosen, m_off, &tbl, &tmp_tail);
     }
 
     free(master);

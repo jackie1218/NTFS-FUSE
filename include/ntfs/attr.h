@@ -196,6 +196,13 @@ ntfs_err_t ntfs_attr_pwrite(ntfs_attr_handle_t *attr, const void *buf, size_t le
 /* Resize/truncate an opened attribute (updates allocated/data/initialized sizes & frees/allocs runs). */
 ntfs_err_t ntfs_attr_truncate(ntfs_attr_handle_t *attr, uint64_t new_size);
 
+/*
+ * Persist a modified non-resident attribute's runlist and size fields to disk,
+ * splitting extents across extension FRSs and updating $ATTRIBUTE_LIST as needed.
+ * Shared by attr.c, compress.c, and alloc.c.
+ */
+ntfs_err_t ntfs_attr_persist_nonresident(ntfs_attr_handle_t *attr);
+
 /* In-record resident attribute helpers (also used by chkdsk & index engine). */
 ntfs_err_t ntfs_frs_find_attr(const uint8_t *frs, size_t frs_size,
                               uint32_t type, const uint8_t *name_utf16le, uint8_t name_len,

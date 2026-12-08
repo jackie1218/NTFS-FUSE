@@ -474,6 +474,7 @@ ntfs_err_t ntfs_alloc_flush(ntfs_alloc_t *alloc) {
         return NTFS_OK;
     }
 
+    /* Quick dirty check under lock */
     pthread_mutex_lock(&alloc->lock);
     bool any_dirty = false;
     size_t dp_bytes = (alloc->num_pages + 7u) / 8u;
@@ -483,8 +484,11 @@ ntfs_err_t ntfs_alloc_flush(ntfs_alloc_t *alloc) {
             break;
         }
     }
+    size_t num_pages    = alloc->num_pages;
+    size_t bitmap_bytes = alloc->bitmap_bytes;
+    pthread_mutex_unlock(&alloc->lock);
+
     if (!any_dirty) {
-        pthread_mutex_unlock(&alloc->lock);
         return NTFS_OK;
     }
 
@@ -492,38 +496,49 @@ ntfs_err_t ntfs_alloc_flush(ntfs_alloc_t *alloc) {
     ntfs_err_t err = ntfs_attr_open(alloc->vol, NTFS_MFT_BITMAP, NTFS_AT_DATA,
                                     NULL, 0, &bm_attr);
     if (err != NTFS_OK) {
-        pthread_mutex_unlock(&alloc->lock);
         return err;
     }
 
-    for (size_t pg = 0; pg < alloc->num_pages; ++pg) {
-        if ((((unsigned int)alloc->dirty_pages[pg >> 3] >> (pg & 7u)) & 1u) == 0) {
-            continue;
-        }
+    uint8_t page_buf[NTFS_BM_PAGE_SIZE];
+    for (size_t pg = 0; pg < num_pages; ++pg) {
         uint64_t off = (uint64_t)pg * NTFS_BM_PAGE_SIZE;
         size_t len = NTFS_BM_PAGE_SIZE;
-        if (off >= bm_attr.data_size) {
+
+        /* Snapshot dirty page under lock, then unlock before I/O (prevents deadlock) */
+        pthread_mutex_lock(&alloc->lock);
+        bool is_dirty = ((((unsigned int)alloc->dirty_pages[pg >> 3] >> (pg & 7u)) & 1u) != 0);
+        if (!is_dirty) {
+            pthread_mutex_unlock(&alloc->lock);
+            continue;
+        }
+        if (off >= bm_attr.data_size || off >= bitmap_bytes) {
             alloc->dirty_pages[pg >> 3] &= (uint8_t)~(1u << (pg & 7u));
+            pthread_mutex_unlock(&alloc->lock);
             continue;
         }
         if (off + len > bm_attr.data_size) {
             len = (size_t)(bm_attr.data_size - off);
         }
-        if (off + len > alloc->bitmap_bytes) {
-            len = (size_t)(alloc->bitmap_bytes - off);
+        if (off + len > bitmap_bytes) {
+            len = (size_t)(bitmap_bytes - off);
         }
+        memcpy(page_buf, alloc->bitmap + off, len);
+        alloc->dirty_pages[pg >> 3] &= (uint8_t)~(1u << (pg & 7u));
+        pthread_mutex_unlock(&alloc->lock);
+
         size_t written = 0;
-        err = ntfs_attr_pwrite(&bm_attr, alloc->bitmap + off, len, off, &written);
+        err = ntfs_attr_pwrite(&bm_attr, page_buf, len, off, &written);
         if (err != NTFS_OK) {
-            ntfs_attr_close(&bm_attr);
+            /* Restore dirty bit on write failure */
+            pthread_mutex_lock(&alloc->lock);
+            alloc->dirty_pages[pg >> 3] |= (uint8_t)(1u << (pg & 7u));
             pthread_mutex_unlock(&alloc->lock);
+            ntfs_attr_close(&bm_attr);
             return err;
         }
-        alloc->dirty_pages[pg >> 3] &= (uint8_t)~(1u << (pg & 7u));
     }
 
     ntfs_attr_close(&bm_attr);
-    pthread_mutex_unlock(&alloc->lock);
     return NTFS_OK;
 }
 
@@ -856,6 +871,7 @@ void ntfs_alloc_mft_zone(const ntfs_alloc_t *alloc,
 static ntfs_err_t update_nonres_attr_in_frs(uint8_t *frs, size_t frs_size,
                                             size_t attr_off,
                                             const ntfs_runlist_t *rl,
+                                            uint32_t bytes_per_cluster,
                                             uint64_t allocated_size,
                                             uint64_t data_size,
                                             uint64_t initialized_size) {
@@ -906,6 +922,10 @@ static ntfs_err_t update_nonres_attr_in_frs(uint8_t *frs, size_t frs_size,
     ntfs_put_le64(a + 0x28, allocated_size);
     ntfs_put_le64(a + 0x30, data_size);
     ntfs_put_le64(a + 0x38, initialized_size);
+    if (ahdr.has_compressed_size && ahdr.mapping_pairs_offset >= 0x48u) {
+        uint64_t comp_bytes = ntfs_runlist_physical_clusters(rl) * (uint64_t)bytes_per_cluster;
+        ntfs_put_le64(a + 0x40, comp_bytes);
+    }
 
     memset(a + ahdr.mapping_pairs_offset, 0, new_attr_len - ahdr.mapping_pairs_offset);
     size_t encoded = 0;
@@ -931,9 +951,9 @@ ntfs_err_t ntfs_mft_expand(ntfs_volume_t *vol, uint64_t min_records) {
         return NTFS_ERR_ROFS;
     }
 
-    uint32_t frs_size = vol->boot.mft_record_size;
+    uint32_t frs_size  = vol->boot.mft_record_size;
     uint32_t clus_size = vol->boot.bytes_per_cluster;
-    uint64_t add_recs = (min_records < 16u) ? 16u : NTFS_ALIGN_UP(min_records, 16u);
+    uint64_t add_recs  = (min_records < 16u) ? 16u : NTFS_ALIGN_UP(min_records, 16u);
     uint64_t add_bytes = 0;
     if (!ntfs_mul_u64(add_recs, frs_size, &add_bytes)) {
         return NTFS_ERR_OVERFLOW;
@@ -943,63 +963,40 @@ ntfs_err_t ntfs_mft_expand(ntfs_volume_t *vol, uint64_t min_records) {
         add_clusters = 1u;
     }
     uint64_t actual_bytes = add_clusters * clus_size;
-    uint64_t actual_recs = actual_bytes / frs_size;
+    uint64_t actual_recs  = actual_bytes / frs_size;
 
-    ntfs_vcn_t start_vcn = (ntfs_vcn_t)ntfs_runlist_total_clusters(&vol->mft_runlist);
-    ntfs_lcn_t hint_lcn = 0;
-    if (vol->mft_runlist.count > 0) {
-        const ntfs_run_t *last = &vol->mft_runlist.runs[vol->mft_runlist.count - 1u];
-        if (last->lcn != NTFS_LCN_HOLE) {
-            hint_lcn = last->lcn + (ntfs_lcn_t)last->len;
-        }
+    uint64_t old_data_size = vol->mft_data_size;
+    uint64_t old_rec_count = vol->mft_record_count;
+    uint64_t new_data_size = 0;
+    if (!ntfs_add_u64(old_data_size, actual_bytes, &new_data_size)) {
+        return NTFS_ERR_OVERFLOW;
     }
+
+    uint64_t cur_total_clus  = ntfs_runlist_total_clusters(&vol->mft_runlist);
+    uint64_t need_total_clus = (new_data_size + clus_size - 1u) / clus_size;
+    uint64_t alloc_clus      = (need_total_clus > cur_total_clus)
+                                   ? (need_total_clus - cur_total_clus)
+                                   : 0u;
 
     ntfs_runlist_t new_runs;
     ntfs_runlist_init(&new_runs);
-    ntfs_err_t err = ntfs_alloc_clusters(vol->alloc, add_clusters, hint_lcn, start_vcn,
-                                         NTFS_ALLOC_MFT, &new_runs);
-    if (err != NTFS_OK) {
-        ntfs_runlist_free(&new_runs);
-        return err;
-    }
+    ntfs_err_t err = NTFS_OK;
 
-    /* Zero-initialize newly allocated $MFT clusters on disk before exposing them */
-    uint8_t *zero_clus = (uint8_t *)calloc(1, clus_size);
-    if (zero_clus == NULL) {
-        (void)ntfs_free_clusters(vol->alloc, &new_runs);
-        ntfs_runlist_free(&new_runs);
-        return NTFS_ERR_NOMEM;
-    }
-    for (size_t i = 0; i < new_runs.count; ++i) {
-        if (new_runs.runs[i].lcn == NTFS_LCN_HOLE) {
-            continue;
-        }
-        for (uint64_t j = 0; j < new_runs.runs[i].len; ++j) {
-            uint64_t off = (uint64_t)(new_runs.runs[i].lcn + (ntfs_lcn_t)j) * clus_size;
-            err = ntfs_io_pwrite(vol->io, zero_clus, clus_size, off);
-            if (err != NTFS_OK) {
-                free(zero_clus);
-                (void)ntfs_free_clusters(vol->alloc, &new_runs);
-                ntfs_runlist_free(&new_runs);
-                return err;
+    if (alloc_clus > 0) {
+        ntfs_lcn_t hint_lcn = 0;
+        if (vol->mft_runlist.count > 0) {
+            const ntfs_run_t *last = &vol->mft_runlist.runs[vol->mft_runlist.count - 1u];
+            if (last->lcn != NTFS_LCN_HOLE) {
+                hint_lcn = last->lcn + (ntfs_lcn_t)last->len;
             }
         }
-    }
-    free(zero_clus);
-
-    /* Update MFT #0 $DATA attribute and vol->mft_runlist */
-    uint8_t *mft0 = (uint8_t *)malloc(frs_size);
-    if (mft0 == NULL) {
-        (void)ntfs_free_clusters(vol->alloc, &new_runs);
-        ntfs_runlist_free(&new_runs);
-        return NTFS_ERR_NOMEM;
-    }
-    err = ntfs_mft_read_record(vol, NTFS_MFT_MFT, mft0);
-    if (err != NTFS_OK) {
-        free(mft0);
-        (void)ntfs_free_clusters(vol->alloc, &new_runs);
-        ntfs_runlist_free(&new_runs);
-        return err;
+        err = ntfs_alloc_clusters(vol->alloc, alloc_clus, hint_lcn,
+                                  (ntfs_vcn_t)cur_total_clus,
+                                  NTFS_ALLOC_MFT, &new_runs);
+        if (err != NTFS_OK) {
+            ntfs_runlist_free(&new_runs);
+            return err;
+        }
     }
 
     ntfs_runlist_t merged;
@@ -1012,42 +1009,86 @@ ntfs_err_t ntfs_mft_expand(ntfs_volume_t *vol, uint64_t min_records) {
             break;
         }
     }
-    if (err == NTFS_OK) {
+    if (err == NTFS_OK && new_runs.count > 0) {
         err = ntfs_runlist_merge(&merged, &new_runs);
     }
     if (err != NTFS_OK) {
         ntfs_runlist_free(&merged);
-        free(mft0);
         (void)ntfs_free_clusters(vol->alloc, &new_runs);
         ntfs_runlist_free(&new_runs);
         return err;
     }
 
-    ntfs_attr_hdr_t data_hdr;
-    size_t data_off = 0;
-    err = ntfs_frs_find_attr(mft0, frs_size, NTFS_AT_DATA, NULL, 0, &data_hdr, &data_off);
-    if (err == NTFS_OK) {
-        uint64_t new_data_size = vol->mft_data_size + actual_bytes;
-        uint64_t new_alloc_size = ntfs_runlist_total_clusters(&merged) * clus_size;
-        err = update_nonres_attr_in_frs(mft0, frs_size, data_off, &merged,
-                                        new_alloc_size, new_data_size, new_data_size);
-        if (err == NTFS_OK) {
-            err = ntfs_mft_write_record(vol, NTFS_MFT_MFT, mft0);
+    /* Zero the ENTIRE new byte range [old_data_size, new_data_size) (including any
+     * preallocated gap) on disk BEFORE exposing the new FRS slots in $MFT:$DATA. */
+    uint8_t *zero_clus = (uint8_t *)calloc(1, clus_size);
+    if (zero_clus == NULL) {
+        ntfs_runlist_free(&merged);
+        (void)ntfs_free_clusters(vol->alloc, &new_runs);
+        ntfs_runlist_free(&new_runs);
+        return NTFS_ERR_NOMEM;
+    }
+    uint64_t zoff = old_data_size;
+    while (zoff < new_data_size) {
+        ntfs_vcn_t vcn = (ntfs_vcn_t)(zoff / clus_size);
+        uint32_t in_c  = (uint32_t)(zoff % clus_size);
+        size_t take    = clus_size - in_c;
+        if (zoff + take > new_data_size) {
+            take = (size_t)(new_data_size - zoff);
         }
+        ntfs_lcn_t lcn = NTFS_LCN_HOLE;
+        uint64_t contig = 0;
+        err = ntfs_runlist_vcn_to_lcn(&merged, vcn, &lcn, &contig);
+        if (err != NTFS_OK || lcn == NTFS_LCN_HOLE) {
+            err = (err == NTFS_OK) ? NTFS_ERR_CORRUPT : err;
+            break;
+        }
+        err = ntfs_io_pwrite(vol->io, zero_clus, take, (uint64_t)lcn * clus_size + in_c);
+        if (err != NTFS_OK) {
+            break;
+        }
+        zoff += take;
+    }
+    free(zero_clus);
+    if (err != NTFS_OK) {
+        ntfs_runlist_free(&merged);
+        (void)ntfs_free_clusters(vol->alloc, &new_runs);
+        ntfs_runlist_free(&new_runs);
+        return err;
+    }
+
+    /* Flush $Bitmap before committing new $MFT:$DATA runs */
+    err = ntfs_alloc_flush(vol->alloc);
+    if (err != NTFS_OK) {
+        ntfs_runlist_free(&merged);
+        (void)ntfs_free_clusters(vol->alloc, &new_runs);
+        ntfs_runlist_free(&new_runs);
+        return err;
+    }
+
+    /* Persist $MFT:$DATA via multi-extent ntfs_attr_persist_nonresident */
+    ntfs_attr_handle_t mft_data;
+    err = ntfs_attr_open(vol, NTFS_MFT_MFT, NTFS_AT_DATA, NULL, 0, &mft_data);
+    if (err == NTFS_OK) {
+        ntfs_runlist_free(&mft_data.runlist);
+        mft_data.runlist = merged;
+        ntfs_runlist_init(&merged);
+        mft_data.allocated_size   = ntfs_runlist_total_clusters(&mft_data.runlist) * clus_size;
+        mft_data.data_size        = new_data_size;
+        mft_data.initialized_size = new_data_size;
+        err = ntfs_attr_persist_nonresident(&mft_data);
         if (err == NTFS_OK) {
             pthread_rwlock_wrlock(&vol->mft_runlist_lock);
             ntfs_runlist_free(&vol->mft_runlist);
-            vol->mft_runlist      = merged;
+            vol->mft_runlist      = mft_data.runlist;
+            ntfs_runlist_init(&mft_data.runlist);
             vol->mft_data_size    = new_data_size;
-            vol->mft_record_count += actual_recs;
+            vol->mft_record_count = old_rec_count + actual_recs;
             pthread_rwlock_unlock(&vol->mft_runlist_lock);
-        } else {
-            ntfs_runlist_free(&merged);
         }
-    } else {
-        ntfs_runlist_free(&merged);
+        ntfs_attr_close(&mft_data);
     }
-    free(mft0);
+    ntfs_runlist_free(&merged);
 
     if (err != NTFS_OK) {
         (void)ntfs_free_clusters(vol->alloc, &new_runs);
@@ -1075,10 +1116,16 @@ ntfs_err_t ntfs_mft_expand(ntfs_volume_t *vol, uint64_t min_records) {
         ntfs_attr_close(&mft_bm);
     }
 
-    if (err == NTFS_OK) {
-        (void)ntfs_mft_sync_mirror(vol);
+    if (err != NTFS_OK) {
+        /* Clamp mft_record_count to bitmap capacity so allocs don't loop-expand */
+        pthread_rwlock_wrlock(&vol->mft_runlist_lock);
+        vol->mft_record_count = old_rec_count;
+        pthread_rwlock_unlock(&vol->mft_runlist_lock);
+        return err;
     }
-    return err;
+
+    (void)ntfs_mft_sync_mirror(vol);
+    return NTFS_OK;
 }
 
 /* ==========================================================================
@@ -1151,6 +1198,35 @@ ntfs_err_t ntfs_badclus_mark(ntfs_volume_t *vol, ntfs_lcn_t lcn, uint64_t count)
         return err;
     }
 
+    /* Ensure bad.runlist spans [0, total_clusters) with sparse holes before merging patch */
+    if (bad.runlist.count == 0) {
+        err = ntfs_runlist_append(&bad.runlist, 0, NTFS_LCN_HOLE, vol->boot.total_clusters);
+    } else {
+        if (bad.runlist.runs[0].vcn > 0) {
+            ntfs_runlist_t lead;
+            ntfs_runlist_init(&lead);
+            err = ntfs_runlist_append(&lead, 0, NTFS_LCN_HOLE, (uint64_t)bad.runlist.runs[0].vcn);
+            if (err == NTFS_OK) {
+                err = ntfs_runlist_merge(&lead, &bad.runlist);
+            }
+            if (err == NTFS_OK) {
+                ntfs_runlist_free(&bad.runlist);
+                bad.runlist = lead;
+            } else {
+                ntfs_runlist_free(&lead);
+            }
+        }
+        uint64_t cur_end = ntfs_runlist_total_clusters(&bad.runlist);
+        if (err == NTFS_OK && cur_end < vol->boot.total_clusters) {
+            err = ntfs_runlist_append(&bad.runlist, (ntfs_vcn_t)cur_end, NTFS_LCN_HOLE,
+                                      vol->boot.total_clusters - cur_end);
+        }
+    }
+    if (err != NTFS_OK) {
+        ntfs_attr_close(&bad);
+        return err;
+    }
+
     ntfs_runlist_t patch;
     ntfs_runlist_init(&patch);
     err = ntfs_runlist_append(&patch, (ntfs_vcn_t)lcn, lcn, count);
@@ -1178,7 +1254,8 @@ ntfs_err_t ntfs_badclus_mark(ntfs_volume_t *vol, ntfs_lcn_t lcn, uint64_t count)
         if (err == NTFS_OK) {
             uint64_t total_bytes = vol->boot.total_clusters * vol->boot.bytes_per_cluster;
             err = update_nonres_attr_in_frs(frs, frs_size, off, &bad.runlist,
-                                            total_bytes, total_bytes, total_bytes);
+                                            vol->boot.bytes_per_cluster,
+                                            total_bytes, total_bytes, 0);
             if (err == NTFS_OK) {
                 err = ntfs_mft_write_record(vol, NTFS_MFT_BADCLUS, frs);
             }
@@ -1215,7 +1292,8 @@ ntfs_err_t ntfs_badclus_clear_all(ntfs_volume_t *vol) {
             if (err == NTFS_OK) {
                 uint64_t total_bytes = vol->boot.total_clusters * vol->boot.bytes_per_cluster;
                 err = update_nonres_attr_in_frs(frs, frs_size, off, &empty,
-                                                total_bytes, total_bytes, total_bytes);
+                                                vol->boot.bytes_per_cluster,
+                                                total_bytes, total_bytes, 0);
                 if (err == NTFS_OK) {
                     err = ntfs_mft_write_record(vol, NTFS_MFT_BADCLUS, frs);
                 }

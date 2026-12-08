@@ -43,7 +43,8 @@ static ntfs_fuse_inode_t *inode_try_unlink_locked(ntfs_inode_table_t *tbl,
     if (target->ino == FUSE_ROOT_ID) {
         return NULL;
     }
-    if (target->lookup_refcount != 0 || target->pin_count != 0 || target->open_count != 0) {
+    if (target->lookup_refcount != 0 || target->pin_count != 0 ||
+        target->open_count != 0 || target->pending_reclaim) {
         return NULL;
     }
     ntfs_fuse_inode_t **pp = &shard->buckets[bkt];
@@ -263,6 +264,33 @@ void ntfs_inode_unlock_pair(ntfs_fuse_inode_t *a, ntfs_fuse_inode_t *b) {
     }
 }
 
+void ntfs_inode_wrlock_sorted(ntfs_fuse_inode_t **inodes, size_t count) {
+    /* Insertion sort ascending by mft_no (count <= 4) */
+    for (size_t i = 1u; i < count; i++) {
+        ntfs_fuse_inode_t *key = inodes[i];
+        size_t j = i;
+        while (j > 0u && inodes[j - 1u]->mft_no > key->mft_no) {
+            inodes[j] = inodes[j - 1u];
+            j--;
+        }
+        inodes[j] = key;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        if (i == 0u || inodes[i] != inodes[i - 1u]) {
+            ntfs_inode_wrlock(inodes[i]);
+        }
+    }
+}
+
+void ntfs_inode_unlock_sorted(ntfs_fuse_inode_t **inodes, size_t count) {
+    for (size_t i = count; i > 0u; i--) {
+        size_t idx = i - 1u;
+        if (idx == 0u || inodes[idx] != inodes[idx - 1u]) {
+            ntfs_inode_unlock(inodes[idx]);
+        }
+    }
+}
+
 void ntfs_inode_update_meta(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode,
                             uint64_t size, struct timespec mtime) {
     if (tbl == NULL || inode == NULL) {
@@ -308,6 +336,82 @@ bool ntfs_inode_check_and_update_meta(ntfs_inode_table_t *tbl,
     inode->has_cached_meta = true;
     pthread_mutex_unlock(&tbl->shards[sidx].lock);
     return keep;
+}
+
+uint32_t ntfs_inode_get_open_count(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode) {
+    if (tbl == NULL || inode == NULL) {
+        return 0u;
+    }
+    size_t sidx = inode_shard_idx(inode->ino);
+    pthread_mutex_lock(&tbl->shards[sidx].lock);
+    uint32_t count = inode->open_count;
+    pthread_mutex_unlock(&tbl->shards[sidx].lock);
+    return count;
+}
+
+void ntfs_inode_set_pending_reclaim(ntfs_inode_table_t *tbl,
+                                    ntfs_fuse_inode_t *inode, bool pending) {
+    if (tbl == NULL || inode == NULL) {
+        return;
+    }
+    size_t sidx = inode_shard_idx(inode->ino);
+    pthread_mutex_lock(&tbl->shards[sidx].lock);
+    inode->pending_reclaim = pending;
+    pthread_mutex_unlock(&tbl->shards[sidx].lock);
+}
+
+bool ntfs_inode_take_reclaim_if_closed(ntfs_inode_table_t *tbl,
+                                       ntfs_fuse_inode_t *inode) {
+    if (tbl == NULL || inode == NULL) {
+        return false;
+    }
+    size_t sidx = inode_shard_idx(inode->ino);
+    pthread_mutex_lock(&tbl->shards[sidx].lock);
+    bool should_reclaim = (inode->pending_reclaim && inode->open_count == 0u);
+    if (should_reclaim) {
+        inode->pending_reclaim = false;
+    }
+    pthread_mutex_unlock(&tbl->shards[sidx].lock);
+    return should_reclaim;
+}
+
+void ntfs_inode_drain_pending_reclaim(ntfs_inode_table_t *tbl,
+                                      void (*reclaim_cb)(ntfs_mft_no_t mft_no, void *ctx),
+                                      void *ctx) {
+    if (tbl == NULL || reclaim_cb == NULL) {
+        return;
+    }
+    ntfs_mft_no_t *list = NULL;
+    size_t count = 0u;
+    size_t cap = 0u;
+
+    for (size_t i = 0; i < NTFS_INODE_SHARDS; i++) {
+        ntfs_inode_shard_t *shard = &tbl->shards[i];
+        pthread_mutex_lock(&shard->lock);
+        for (size_t b = 0; b < NTFS_INODE_BUCKETS; b++) {
+            for (ntfs_fuse_inode_t *cur = shard->buckets[b]; cur != NULL; cur = cur->next) {
+                if (cur->pending_reclaim) {
+                    if (count == cap) {
+                        size_t new_cap = (cap == 0u) ? 16u : (cap * 2u);
+                        ntfs_mft_no_t *grown = realloc(list, new_cap * sizeof(ntfs_mft_no_t));
+                        if (grown == NULL) {
+                            continue;
+                        }
+                        list = grown;
+                        cap = new_cap;
+                    }
+                    cur->pending_reclaim = false;
+                    list[count++] = cur->mft_no;
+                }
+            }
+        }
+        pthread_mutex_unlock(&shard->lock);
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        reclaim_cb(list[i], ctx);
+    }
+    free(list);
 }
 
 /* ==========================================================================

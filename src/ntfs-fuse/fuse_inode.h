@@ -66,10 +66,13 @@ typedef struct ntfs_fuse_inode {
 
     pthread_rwlock_t         rwlock;
 
-    /* Metadata snapshot for keep_cache coherency on open() */
+    /* Metadata snapshot for keep_cache coherency on open() / opendir() */
     bool                     has_cached_meta;
     uint64_t                 cached_size;
     struct timespec          cached_mtime;
+
+    /* Set when unlinked/overwritten while open_count > 0; reclaimed on last close */
+    bool                     pending_reclaim;
 
     struct ntfs_fuse_inode  *next;
 } ntfs_fuse_inode_t;
@@ -130,18 +133,28 @@ static inline void ntfs_inode_unlock(ntfs_fuse_inode_t *inode) {
     pthread_rwlock_unlock(&inode->rwlock);
 }
 
-/* Deadlock-free ordered write-locking of two directory inodes (by mft_no). */
+/* Deadlock-free ordered write-locking of 2..4 inodes (ascending mft_no). */
 void ntfs_inode_wrlock_pair(ntfs_fuse_inode_t *a, ntfs_fuse_inode_t *b);
 void ntfs_inode_unlock_pair(ntfs_fuse_inode_t *a, ntfs_fuse_inode_t *b);
+void ntfs_inode_wrlock_sorted(ntfs_fuse_inode_t **inodes, size_t count);
+void ntfs_inode_unlock_sorted(ntfs_fuse_inode_t **inodes, size_t count);
 
-/* Thread-safe metadata cache helpers (synchronized under inode shard lock). */
-void ntfs_inode_update_meta(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode,
-                            uint64_t size, struct timespec mtime);
-void ntfs_inode_invalidate_meta(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode);
-bool ntfs_inode_check_and_update_meta(ntfs_inode_table_t *tbl,
-                                      ntfs_fuse_inode_t *inode,
-                                      uint64_t size, struct timespec mtime,
-                                      bool allow_keep_cache);
+/* Thread-safe metadata cache & deferred-reclaim helpers (under inode shard lock). */
+void     ntfs_inode_update_meta(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode,
+                                uint64_t size, struct timespec mtime);
+void     ntfs_inode_invalidate_meta(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode);
+bool     ntfs_inode_check_and_update_meta(ntfs_inode_table_t *tbl,
+                                          ntfs_fuse_inode_t *inode,
+                                          uint64_t size, struct timespec mtime,
+                                          bool allow_keep_cache);
+uint32_t ntfs_inode_get_open_count(ntfs_inode_table_t *tbl, ntfs_fuse_inode_t *inode);
+void     ntfs_inode_set_pending_reclaim(ntfs_inode_table_t *tbl,
+                                        ntfs_fuse_inode_t *inode, bool pending);
+bool     ntfs_inode_take_reclaim_if_closed(ntfs_inode_table_t *tbl,
+                                           ntfs_fuse_inode_t *inode);
+void     ntfs_inode_drain_pending_reclaim(ntfs_inode_table_t *tbl,
+                                          void (*reclaim_cb)(ntfs_mft_no_t mft_no, void *ctx),
+                                          void *ctx);
 
 /* ==========================================================================
  * Open File / Directory Handle Table (ntfs_fh_t)

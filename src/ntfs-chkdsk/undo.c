@@ -187,6 +187,12 @@ static ntfs_err_t undo_record_preimage(chkdsk_undo_t *undo, ntfs_io_t *base,
         return err;
     }
 
+    off_t prev_end = lseek(undo->fd, 0, SEEK_END);
+    if (prev_end < 0) {
+        free(orig);
+        return NTFS_ERR_IO;
+    }
+
     uint8_t rec_hdr[UNDO_REC_HDR_SIZE];
     ntfs_put_le64(rec_hdr + 0, offset);
     ntfs_put_le32(rec_hdr + 8, (uint32_t)len);
@@ -198,11 +204,12 @@ static ntfs_err_t undo_record_preimage(chkdsk_undo_t *undo, ntfs_io_t *base,
     }
     free(orig);
 
-    if (err != NTFS_OK) {
-        return err;
-    }
-    if (fdatasync(undo->fd) != 0) {
-        return NTFS_ERR_IO;
+    if (err != NTFS_OK || fdatasync(undo->fd) != 0) {
+        if (ftruncate(undo->fd, prev_end) != 0) {
+            /* best-effort truncation on write failure */
+        }
+        (void)lseek(undo->fd, prev_end, SEEK_SET);
+        return (err != NTFS_OK) ? err : NTFS_ERR_IO;
     }
     undo->record_count++;
     return NTFS_OK;
@@ -348,6 +355,7 @@ int chkdsk_undo_rollback(const char *undo_path, const char *target_path) {
         return CHKDSK_EXIT_COULD_NOT_CHK;
     }
     uint32_t ver = ntfs_le32(hdr + 8);
+    uint64_t undo_serial = ntfs_le64(hdr + 20);
     uint32_t stored_crc = ntfs_le32(hdr + 44);
     if (ver != UNDO_VERSION || stored_crc != chkdsk_crc32c(hdr, 44)) {
         fprintf(stderr, "Error: Undo log header version or CRC32C mismatch.\n");
@@ -355,11 +363,40 @@ int chkdsk_undo_rollback(const char *undo_path, const char *target_path) {
         return CHKDSK_EXIT_COULD_NOT_CHK;
     }
 
-    /* Scan records */
+    /* Validate target volume serial (read-only) before opening target O_RDWR */
+    {
+        int rfd = open(target_path, O_RDONLY);
+        if (rfd < 0) {
+            fprintf(stderr, "Error: Cannot open target '%s' for serial verification: %s\n",
+                    target_path, strerror(errno));
+            close(ufd);
+            return CHKDSK_EXIT_COULD_NOT_CHK;
+        }
+        struct stat st_t;
+        uint8_t sec0[512];
+        if (fstat(rfd, &st_t) == 0 && pread_all_fd(rfd, sec0, sizeof(sec0), 0) == NTFS_OK) {
+            ntfs_boot_t tboot;
+            uint64_t tsz = (st_t.st_size > 0) ? (uint64_t)st_t.st_size : UINT64_MAX;
+            if (ntfs_boot_parse(sec0, sizeof(sec0), tsz, &tboot) == NTFS_OK &&
+                undo_serial != 0ULL && tboot.volume_serial_number != undo_serial) {
+                fprintf(stderr, "Error: Target volume serial (0x%016llx) does not match undo log (0x%016llx).\n",
+                        (unsigned long long)tboot.volume_serial_number,
+                        (unsigned long long)undo_serial);
+                close(rfd);
+                close(ufd);
+                return CHKDSK_EXIT_COULD_NOT_CHK;
+            }
+        }
+        close(rfd);
+    }
+
+    /* Pass 1: Scan records AND verify ALL record CRC32Cs read-only BEFORE writing to target */
     undo_rec_index_t *recs = NULL;
     size_t rec_count = 0;
     size_t rec_cap = 0;
     uint64_t pos = UNDO_HDR_SIZE;
+    uint8_t *buf = NULL;
+    size_t buf_cap = 0;
 
     while (pos < file_size) {
         if (file_size - pos >= UNDO_FTR_SIZE) {
@@ -388,10 +425,32 @@ int chkdsk_undo_rollback(const char *undo_path, const char *target_path) {
             break;
         }
 
+        if (length > buf_cap) {
+            uint8_t *nb = (uint8_t *)realloc(buf, length);
+            if (nb == NULL) {
+                free(buf);
+                free(recs);
+                close(ufd);
+                return CHKDSK_EXIT_COULD_NOT_CHK;
+            }
+            buf = nb;
+            buf_cap = length;
+        }
+        if (pread_all_fd(ufd, buf, length, data_off) != NTFS_OK ||
+            chkdsk_crc32c(buf, length) != rec_crc) {
+            fprintf(stderr, "Error: CRC32C mismatch in undo record %zu; aborting before modifying target.\n",
+                    rec_count);
+            free(buf);
+            free(recs);
+            close(ufd);
+            return CHKDSK_EXIT_COULD_NOT_CHK;
+        }
+
         if (rec_count == rec_cap) {
             size_t new_cap = (rec_cap == 0) ? 256u : rec_cap * 2u;
             undo_rec_index_t *tmp = (undo_rec_index_t *)realloc(recs, new_cap * sizeof(*tmp));
             if (tmp == NULL) {
+                free(buf);
                 free(recs);
                 close(ufd);
                 return CHKDSK_EXIT_COULD_NOT_CHK;
@@ -411,38 +470,17 @@ int chkdsk_undo_rollback(const char *undo_path, const char *target_path) {
     if (tfd < 0) {
         fprintf(stderr, "Error: Cannot open target '%s' read-write for rollback: %s\n",
                 target_path, strerror(errno));
+        free(buf);
         free(recs);
         close(ufd);
         return CHKDSK_EXIT_COULD_NOT_CHK;
     }
 
-    /* Replay records in reverse order (last-to-first) */
-    uint8_t *buf = NULL;
-    size_t buf_cap = 0;
+    /* Pass 2: Replay verified records in reverse order (last-to-first) */
     for (size_t i = rec_count; i > 0; i--) {
         const undo_rec_index_t *r = &recs[i - 1];
-        if (r->length > buf_cap) {
-            uint8_t *nb = (uint8_t *)realloc(buf, r->length);
-            if (nb == NULL) {
-                free(buf);
-                free(recs);
-                close(tfd);
-                close(ufd);
-                return CHKDSK_EXIT_COULD_NOT_CHK;
-            }
-            buf = nb;
-            buf_cap = r->length;
-        }
         if (pread_all_fd(ufd, buf, r->length, r->log_data_off) != NTFS_OK) {
             fprintf(stderr, "Error: Failed reading undo record %zu.\n", i - 1);
-            free(buf);
-            free(recs);
-            close(tfd);
-            close(ufd);
-            return CHKDSK_EXIT_COULD_NOT_CHK;
-        }
-        if (chkdsk_crc32c(buf, r->length) != r->crc32c) {
-            fprintf(stderr, "Error: CRC32C mismatch in undo record %zu; aborting rollback.\n", i - 1);
             free(buf);
             free(recs);
             close(tfd);

@@ -313,6 +313,7 @@ static ntfs_err_t read_cu_from_disk(ntfs_attr_handle_t *attr, uint64_t cu_idx,
 
     ntfs_vcn_t base_vcn = (ntfs_vcn_t)(cu_idx * cu_clusters);
     uint64_t alloc_cnt = 0;
+    bool has_hole = false;
     for (uint32_t i = 0; i < cu_clusters; ) {
         ntfs_lcn_t lcn = NTFS_LCN_HOLE;
         uint64_t contig = 0;
@@ -327,6 +328,8 @@ static ntfs_err_t read_cu_from_disk(ntfs_attr_handle_t *attr, uint64_t cu_idx,
         uint64_t take = (contig > cu_clusters - i) ? (cu_clusters - i) : contig;
         if (lcn != NTFS_LCN_HOLE) {
             alloc_cnt += take;
+        } else {
+            has_hole = true;
         }
         i += (uint32_t)take;
     }
@@ -336,22 +339,28 @@ static ntfs_err_t read_cu_from_disk(ntfs_attr_handle_t *attr, uint64_t cu_idx,
         return NTFS_OK;
     }
 
-    if (alloc_cnt == cu_clusters) {
-        /* Raw uncompressed CU */
+    if (!has_hole || alloc_cnt == cu_clusters) {
+        /* Raw uncompressed CU (including Windows partial uncompressed final CU with no hole) */
+        memset(cu_buf, 0, cu_bytes);
         uint32_t done = 0;
         while (done < cu_clusters) {
             ntfs_lcn_t lcn = NTFS_LCN_HOLE;
             uint64_t contig = 0;
             ntfs_err_t err = ntfs_runlist_vcn_to_lcn(&attr->runlist, base_vcn + (ntfs_vcn_t)done,
                                                      &lcn, &contig);
+            if (err == NTFS_ERR_NOENT) {
+                break;
+            }
             if (err != NTFS_OK) {
                 return err;
             }
             uint32_t take = (contig > cu_clusters - done) ? (cu_clusters - done) : (uint32_t)contig;
-            err = ntfs_io_pread(vol->io, cu_buf + (size_t)done * clus_size,
-                                (size_t)take * clus_size, (uint64_t)lcn * clus_size);
-            if (err != NTFS_OK) {
-                return err;
+            if (lcn != NTFS_LCN_HOLE) {
+                err = ntfs_io_pread(vol->io, cu_buf + (size_t)done * clus_size,
+                                    (size_t)take * clus_size, (uint64_t)lcn * clus_size);
+                if (err != NTFS_OK) {
+                    return err;
+                }
             }
             done += take;
         }
@@ -460,86 +469,139 @@ ntfs_err_t ntfs_lznt1_pread(ntfs_attr_handle_t *attr, void *buf, size_t len,
     return NTFS_OK;
 }
 
-static ntfs_err_t persist_compressed_attr_meta(ntfs_attr_handle_t *attr) {
-    ntfs_volume_t *vol = attr->vol;
-    uint32_t frs_size  = vol->boot.mft_record_size;
-    uint8_t *frs = (uint8_t *)malloc(frs_size);
-    if (frs == NULL) {
-        return NTFS_ERR_NOMEM;
-    }
-    ntfs_err_t err = ntfs_mft_read_record(vol, attr->base_mft_no, frs);
+static ntfs_err_t clone_runlist(const ntfs_runlist_t *src, ntfs_runlist_t *dst) {
+    ntfs_runlist_init(dst);
+    ntfs_err_t err = ntfs_runlist_reserve(dst, src->count);
     if (err != NTFS_OK) {
-        free(frs);
         return err;
     }
-
-    ntfs_attr_hdr_t ahdr;
-    size_t attr_off = 0;
-    err = ntfs_frs_find_attr(frs, frs_size, attr->type,
-                             attr->name_len ? attr->name_utf16le : NULL,
-                             attr->name_len, &ahdr, &attr_off);
-    if (err != NTFS_OK || ahdr.non_resident == 0) {
-        free(frs);
-        return (err == NTFS_OK) ? NTFS_ERR_CORRUPT : err;
-    }
-
-    ntfs_mft_hdr_t mhdr;
-    err = ntfs_mft_parse_hdr(frs, frs_size, &mhdr);
-    if (err != NTFS_OK) {
-        free(frs);
-        return err;
-    }
-
-    size_t mp_len = 0;
-    err = ntfs_runlist_encode(&attr->runlist, 0, attr->runlist.count, NULL, 0, &mp_len);
-    if (err != NTFS_OK) {
-        free(frs);
-        return err;
-    }
-
-    size_t new_len = NTFS_ALIGN8((size_t)ahdr.mapping_pairs_offset + mp_len);
-    size_t old_len = (size_t)ahdr.length;
-    if (new_len > old_len) {
-        size_t delta = new_len - old_len;
-        if ((size_t)mhdr.bytes_in_use + delta > frs_size) {
-            free(frs);
-            return NTFS_ERR_NOSPC;
+    for (size_t i = 0; i < src->count; ++i) {
+        err = ntfs_runlist_append(dst, src->runs[i].vcn, src->runs[i].lcn, src->runs[i].len);
+        if (err != NTFS_OK) {
+            ntfs_runlist_free(dst);
+            return err;
         }
-        memmove(frs + attr_off + new_len, frs + attr_off + old_len,
-                (size_t)mhdr.bytes_in_use - (attr_off + old_len));
-        mhdr.bytes_in_use += (uint32_t)delta;
-    } else if (new_len < old_len) {
-        size_t delta = old_len - new_len;
-        memmove(frs + attr_off + new_len, frs + attr_off + old_len,
-                (size_t)mhdr.bytes_in_use - (attr_off + old_len));
-        mhdr.bytes_in_use -= (uint32_t)delta;
-        memset(frs + mhdr.bytes_in_use, 0, delta);
+    }
+    return NTFS_OK;
+}
+
+static ntfs_err_t collect_cu_phys_runs(ntfs_runlist_t *rl, ntfs_vcn_t base_vcn,
+                                       uint32_t cu_clusters, ntfs_runlist_t *out_phys) {
+    for (uint32_t i = 0; i < cu_clusters; ) {
+        ntfs_lcn_t lcn = NTFS_LCN_HOLE;
+        uint64_t contig = 0;
+        ntfs_err_t err = ntfs_runlist_vcn_to_lcn(rl, base_vcn + (ntfs_vcn_t)i, &lcn, &contig);
+        if (err == NTFS_ERR_NOENT) {
+            break;
+        }
+        if (err != NTFS_OK) {
+            return err;
+        }
+        uint32_t step = (contig > cu_clusters - i) ? (cu_clusters - i) : (uint32_t)contig;
+        if (lcn != NTFS_LCN_HOLE) {
+            err = ntfs_runlist_append(out_phys, base_vcn + (ntfs_vcn_t)i, lcn, step);
+            if (err != NTFS_OK) {
+                return err;
+            }
+        }
+        i += step;
+    }
+    return NTFS_OK;
+}
+
+/* Encode & write a single CU buffer, appending newly allocated physical runs to all_new_rl
+ * and merging the CU into attr->runlist. Does NOT free old CU clusters (caller frees after persist). */
+static ntfs_err_t write_single_cu(ntfs_attr_handle_t *attr, uint64_t cu_idx,
+                                  uint32_t cu_clusters, const uint8_t *cu_buf,
+                                  uint8_t *comp_buf, ntfs_runlist_t *all_old_rl,
+                                  ntfs_runlist_t *all_new_rl) {
+    ntfs_volume_t *vol = attr->vol;
+    uint32_t clus_size = vol->boot.bytes_per_cluster;
+    size_t   cu_bytes  = (size_t)cu_clusters * clus_size;
+    ntfs_vcn_t base_vcn = (ntfs_vcn_t)(cu_idx * cu_clusters);
+
+    ntfs_err_t err = collect_cu_phys_runs(&attr->runlist, base_vcn, cu_clusters, all_old_rl);
+    if (err != NTFS_OK) {
+        return err;
     }
 
-    uint8_t *a = frs + attr_off;
-    uint64_t total_vcn = ntfs_runlist_total_clusters(&attr->runlist);
-    ntfs_put_le32(a + 0x04, (uint32_t)new_len);
-    ntfs_put_sle64(a + 0x10, 0);
-    ntfs_put_sle64(a + 0x18, (total_vcn > 0) ? (ntfs_vcn_t)(total_vcn - 1u) : -1);
-    ntfs_put_le64(a + 0x28, attr->allocated_size);
-    ntfs_put_le64(a + 0x30, attr->data_size);
-    ntfs_put_le64(a + 0x38, attr->initialized_size);
-    if (ahdr.has_compressed_size || ahdr.mapping_pairs_offset >= 0x48u) {
-        ntfs_put_le64(a + 0x40, attr->compressed_size);
+    ntfs_runlist_t cu_rl;
+    ntfs_runlist_init(&cu_rl);
+
+    if (is_all_zero(cu_buf, cu_bytes)) {
+        err = ntfs_runlist_append(&cu_rl, base_vcn, NTFS_LCN_HOLE, cu_clusters);
+    } else {
+        size_t comp_len = 0;
+        ntfs_err_t cerr = ntfs_lznt1_compress_cu(cu_buf, cu_bytes,
+                                                 comp_buf, cu_bytes, &comp_len);
+        uint32_t k = (cerr == NTFS_OK)
+            ? (uint32_t)((comp_len + clus_size - 1u) / clus_size)
+            : cu_clusters;
+        if (k == 0) {
+            k = 1u;
+        }
+        bool store_compressed = (cerr == NTFS_OK && k < cu_clusters);
+        uint32_t alloc_k = store_compressed ? k : cu_clusters;
+        const uint8_t *wsrc = store_compressed ? comp_buf : cu_buf;
+        size_t wsrc_len = store_compressed ? comp_len : cu_bytes;
+
+        if (store_compressed && comp_len < (size_t)k * clus_size) {
+            memset(comp_buf + comp_len, 0, (size_t)k * clus_size - comp_len);
+            wsrc_len = (size_t)k * clus_size;
+        }
+
+        err = ntfs_alloc_clusters(vol->alloc, alloc_k, 0, base_vcn,
+                                  NTFS_ALLOC_DATA, &cu_rl);
+        if (err == NTFS_OK) {
+            for (size_t r = 0; r < cu_rl.count; ++r) {
+                if (cu_rl.runs[r].lcn != NTFS_LCN_HOLE) {
+                    err = ntfs_runlist_append(all_new_rl, cu_rl.runs[r].vcn,
+                                              cu_rl.runs[r].lcn, cu_rl.runs[r].len);
+                    if (err != NTFS_OK) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (err == NTFS_OK) {
+            size_t src_off = 0;
+            for (size_t r = 0; r < cu_rl.count && src_off < wsrc_len; ++r) {
+                size_t rbytes = (size_t)cu_rl.runs[r].len * clus_size;
+                if (src_off + rbytes > wsrc_len) {
+                    rbytes = wsrc_len - src_off;
+                }
+                err = ntfs_io_pwrite(vol->io, wsrc + src_off, rbytes,
+                                     (uint64_t)cu_rl.runs[r].lcn * clus_size);
+                if (err != NTFS_OK) {
+                    break;
+                }
+                src_off += rbytes;
+            }
+            if (err == NTFS_OK && store_compressed) {
+                err = ntfs_runlist_append(&cu_rl, base_vcn + (ntfs_vcn_t)k,
+                                          NTFS_LCN_HOLE, cu_clusters - k);
+            }
+        }
     }
 
-    memset(a + ahdr.mapping_pairs_offset, 0, new_len - ahdr.mapping_pairs_offset);
-    size_t enc = 0;
-    err = ntfs_runlist_encode(&attr->runlist, 0, attr->runlist.count,
-                              a + ahdr.mapping_pairs_offset,
-                              new_len - ahdr.mapping_pairs_offset, &enc);
     if (err == NTFS_OK) {
-        err = ntfs_mft_write_hdr(frs, frs_size, &mhdr);
+        uint64_t cur_total_vcn = ntfs_runlist_total_clusters(&attr->runlist);
+        if ((uint64_t)base_vcn > cur_total_vcn) {
+            ntfs_runlist_t gap;
+            ntfs_runlist_init(&gap);
+            err = ntfs_runlist_append(&gap, (ntfs_vcn_t)cur_total_vcn, NTFS_LCN_HOLE,
+                                      (uint64_t)base_vcn - cur_total_vcn);
+            if (err == NTFS_OK) {
+                err = ntfs_runlist_merge(&attr->runlist, &gap);
+            }
+            ntfs_runlist_free(&gap);
+        }
     }
+
     if (err == NTFS_OK) {
-        err = ntfs_mft_write_record(vol, attr->base_mft_no, frs);
+        err = ntfs_runlist_merge(&attr->runlist, &cu_rl);
     }
-    free(frs);
+    ntfs_runlist_free(&cu_rl);
     return err;
 }
 
@@ -575,12 +637,54 @@ ntfs_err_t ntfs_lznt1_pwrite(ntfs_attr_handle_t *attr, const void *buf, size_t l
         return NTFS_ERR_NOMEM;
     }
 
+    /* Save original runlist and sizes for atomic rollback on any failure */
+    ntfs_runlist_t orig_rl, all_old_rl, all_new_rl;
+    ntfs_runlist_init(&all_old_rl);
+    ntfs_runlist_init(&all_new_rl);
+    ntfs_err_t err = clone_runlist(&attr->runlist, &orig_rl);
+    if (err != NTFS_OK) {
+        free(cu_buf);
+        free(comp_buf);
+        return err;
+    }
+    uint64_t orig_alloc = attr->allocated_size;
+    uint64_t orig_data  = attr->data_size;
+    uint64_t orig_init  = attr->initialized_size;
+    uint64_t orig_comp  = attr->compressed_size;
+
+    /* VDL gap zeroing: if writing past initialized_size, zero any allocated CUs
+     * intersecting [initialized_size, offset) so stale bytes are never exposed. */
+    if (offset > attr->initialized_size) {
+        uint64_t zpos = attr->initialized_size;
+        while (zpos < offset && err == NTFS_OK) {
+            uint64_t zcu   = zpos / cu_bytes;
+            size_t   in_cu = (size_t)(zpos % cu_bytes);
+            size_t   zlen  = cu_bytes - in_cu;
+            if (zpos + zlen > offset) {
+                zlen = (size_t)(offset - zpos);
+            }
+            /* Only rewrite if CU has allocated clusters (sparse CUs are already zero) */
+            ntfs_runlist_t chk;
+            ntfs_runlist_init(&chk);
+            err = collect_cu_phys_runs(&attr->runlist, (ntfs_vcn_t)(zcu * cu_clusters),
+                                       cu_clusters, &chk);
+            bool has_phys = (chk.count > 0);
+            ntfs_runlist_free(&chk);
+            if (err == NTFS_OK && has_phys) {
+                err = read_cu_from_disk(attr, zcu, cu_clusters, cu_buf);
+                if (err == NTFS_OK) {
+                    memset(cu_buf + in_cu, 0, zlen);
+                    err = write_single_cu(attr, zcu, cu_clusters, cu_buf, comp_buf,
+                                          &all_old_rl, &all_new_rl);
+                }
+            }
+            zpos += zlen;
+        }
+    }
+
     const uint8_t *in = (const uint8_t *)buf;
     size_t done = 0;
-    bool any_committed = false;
-    ntfs_err_t err = NTFS_OK;
-
-    while (done < len) {
+    while (done < len && err == NTFS_OK) {
         uint64_t cur_off = offset + done;
         uint64_t cu_idx  = cur_off / cu_bytes;
         size_t   in_cu   = (size_t)(cur_off % cu_bytes);
@@ -589,7 +693,6 @@ ntfs_err_t ntfs_lznt1_pwrite(ntfs_attr_handle_t *attr, const void *buf, size_t l
             take = len - done;
         }
 
-        /* RMW if partial CU overwrite */
         if (in_cu != 0 || take < cu_bytes) {
             err = read_cu_from_disk(attr, cu_idx, cu_clusters, cu_buf);
             if (err != NTFS_OK) {
@@ -597,131 +700,18 @@ ntfs_err_t ntfs_lznt1_pwrite(ntfs_attr_handle_t *attr, const void *buf, size_t l
             }
         }
         memcpy(cu_buf + in_cu, in + done, take);
-
-        ntfs_vcn_t base_vcn = (ntfs_vcn_t)(cu_idx * cu_clusters);
-
-        /* Record existing physical clusters in this CU (free ONLY after new CU write succeeds) */
-        ntfs_runlist_t old_cu_rl;
-        ntfs_runlist_init(&old_cu_rl);
-        for (uint32_t i = 0; i < cu_clusters; ) {
-            ntfs_lcn_t lcn = NTFS_LCN_HOLE;
-            uint64_t contig = 0;
-            ntfs_err_t lerr = ntfs_runlist_vcn_to_lcn(&attr->runlist, base_vcn + (ntfs_vcn_t)i,
-                                                      &lcn, &contig);
-            if (lerr == NTFS_ERR_NOENT) {
-                break;
-            }
-            if (lerr != NTFS_OK) {
-                err = lerr;
-                break;
-            }
-            uint32_t step = (contig > cu_clusters - i) ? (cu_clusters - i) : (uint32_t)contig;
-            if (lcn != NTFS_LCN_HOLE) {
-                err = ntfs_runlist_append(&old_cu_rl, base_vcn + (ntfs_vcn_t)i, lcn, step);
-                if (err != NTFS_OK) {
-                    break;
-                }
-            }
-            i += step;
-        }
+        err = write_single_cu(attr, cu_idx, cu_clusters, cu_buf, comp_buf,
+                              &all_old_rl, &all_new_rl);
         if (err != NTFS_OK) {
-            ntfs_runlist_free(&old_cu_rl);
             break;
         }
-
-        /* Allocate and write new CU BEFORE freeing old CU clusters */
-        ntfs_runlist_t cu_rl;
-        ntfs_runlist_init(&cu_rl);
-
-        if (is_all_zero(cu_buf, cu_bytes)) {
-            err = ntfs_runlist_append(&cu_rl, base_vcn, NTFS_LCN_HOLE, cu_clusters);
-        } else {
-            size_t comp_len = 0;
-            ntfs_err_t cerr = ntfs_lznt1_compress_cu(cu_buf, cu_bytes,
-                                                     comp_buf, cu_bytes, &comp_len);
-            uint32_t k = (cerr == NTFS_OK)
-                ? (uint32_t)((comp_len + clus_size - 1u) / clus_size)
-                : cu_clusters;
-            if (k == 0) {
-                k = 1u;
-            }
-            bool store_compressed = (cerr == NTFS_OK && k < cu_clusters);
-            uint32_t alloc_k = store_compressed ? k : cu_clusters;
-            const uint8_t *wsrc = store_compressed ? comp_buf : cu_buf;
-            size_t wsrc_len = store_compressed ? comp_len : cu_bytes;
-
-            if (store_compressed && comp_len < (size_t)k * clus_size) {
-                memset(comp_buf + comp_len, 0, (size_t)k * clus_size - comp_len);
-                wsrc_len = (size_t)k * clus_size;
-            }
-
-            err = ntfs_alloc_clusters(vol->alloc, alloc_k, 0, base_vcn,
-                                      NTFS_ALLOC_DATA, &cu_rl);
-            if (err == NTFS_OK) {
-                size_t src_off = 0;
-                for (size_t r = 0; r < cu_rl.count && src_off < wsrc_len; ++r) {
-                    size_t rbytes = (size_t)cu_rl.runs[r].len * clus_size;
-                    if (src_off + rbytes > wsrc_len) {
-                        rbytes = wsrc_len - src_off;
-                    }
-                    err = ntfs_io_pwrite(vol->io, wsrc + src_off, rbytes,
-                                         (uint64_t)cu_rl.runs[r].lcn * clus_size);
-                    if (err != NTFS_OK) {
-                        break;
-                    }
-                    src_off += rbytes;
-                }
-                if (err == NTFS_OK && store_compressed) {
-                    err = ntfs_runlist_append(&cu_rl, base_vcn + (ntfs_vcn_t)k,
-                                              NTFS_LCN_HOLE, cu_clusters - k);
-                }
-            }
-        }
-
-        if (err == NTFS_OK) {
-            /* Pad any gap CUs before base_vcn with sparse runs */
-            uint64_t cur_total_vcn = ntfs_runlist_total_clusters(&attr->runlist);
-            if ((uint64_t)base_vcn > cur_total_vcn) {
-                ntfs_runlist_t gap;
-                ntfs_runlist_init(&gap);
-                err = ntfs_runlist_append(&gap, (ntfs_vcn_t)cur_total_vcn, NTFS_LCN_HOLE,
-                                          (uint64_t)base_vcn - cur_total_vcn);
-                if (err == NTFS_OK) {
-                    err = ntfs_runlist_merge(&attr->runlist, &gap);
-                }
-                ntfs_runlist_free(&gap);
-            }
-        }
-
-        if (err == NTFS_OK) {
-            err = ntfs_runlist_merge(&attr->runlist, &cu_rl);
-        }
-
-        if (err != NTFS_OK) {
-            /* Roll back newly allocated clusters; old CU remains intact */
-            if (vol->alloc != NULL) {
-                (void)ntfs_free_clusters(vol->alloc, &cu_rl);
-            }
-            ntfs_runlist_free(&cu_rl);
-            ntfs_runlist_free(&old_cu_rl);
-            break;
-        }
-
-        /* New CU is committed into runlist: now safely free old CU clusters */
-        if (vol->alloc != NULL && old_cu_rl.count > 0) {
-            (void)ntfs_free_clusters(vol->alloc, &old_cu_rl);
-        }
-        ntfs_runlist_free(&cu_rl);
-        ntfs_runlist_free(&old_cu_rl);
-
         done += take;
-        any_committed = true;
     }
 
     free(cu_buf);
     free(comp_buf);
 
-    if (any_committed) {
+    if (err == NTFS_OK) {
         uint64_t end_off = offset + done;
         if (end_off > attr->data_size) {
             attr->data_size = end_off;
@@ -731,14 +721,184 @@ ntfs_err_t ntfs_lznt1_pwrite(ntfs_attr_handle_t *attr, const void *buf, size_t l
         }
         attr->allocated_size  = ntfs_runlist_total_clusters(&attr->runlist) * clus_size;
         attr->compressed_size = ntfs_runlist_physical_clusters(&attr->runlist) * clus_size;
-        ntfs_err_t perr = persist_compressed_attr_meta(attr);
-        if (err == NTFS_OK) {
-            err = perr;
+
+        /* Flush $Bitmap BEFORE persisting MFT, then free old CU clusters AFTER persist */
+        if (vol->alloc != NULL) {
+            err = ntfs_alloc_flush(vol->alloc);
         }
         if (err == NTFS_OK) {
-            *out_written = done;
+            err = ntfs_attr_persist_nonresident(attr);
         }
     }
+
+    if (err == NTFS_OK) {
+        if (vol->alloc != NULL && all_old_rl.count > 0) {
+            (void)ntfs_free_clusters(vol->alloc, &all_old_rl);
+        }
+        *out_written = done;
+    } else {
+        /* Roll back newly allocated clusters and restore original attr state */
+        if (vol->alloc != NULL && all_new_rl.count > 0) {
+            (void)ntfs_free_clusters(vol->alloc, &all_new_rl);
+        }
+        ntfs_runlist_free(&attr->runlist);
+        attr->runlist          = orig_rl;
+        ntfs_runlist_init(&orig_rl);
+        attr->allocated_size   = orig_alloc;
+        attr->data_size        = orig_data;
+        attr->initialized_size = orig_init;
+        attr->compressed_size  = orig_comp;
+    }
+
+    ntfs_runlist_free(&orig_rl);
+    ntfs_runlist_free(&all_old_rl);
+    ntfs_runlist_free(&all_new_rl);
+    return err;
+}
+
+ntfs_err_t ntfs_lznt1_truncate(ntfs_attr_handle_t *attr, uint64_t new_size) {
+    if (attr == NULL) {
+        return NTFS_ERR_INVAL;
+    }
+    if (attr->vol->opts.read_only) {
+        return NTFS_ERR_ROFS;
+    }
+    if (!attr->non_resident || (attr->flags & NTFS_ATTR_FLAG_COMPRESSED) == 0) {
+        return ntfs_attr_truncate(attr, new_size);
+    }
+
+    ntfs_volume_t *vol   = attr->vol;
+    uint32_t clus_size   = vol->boot.bytes_per_cluster;
+    uint32_t cu_shift    = (attr->compression_unit > 0 && attr->compression_unit <= 8u)
+                               ? attr->compression_unit
+                               : NTFS_LZNT1_DEFAULT_CU_SHIFT;
+    uint32_t cu_clusters = 1u << cu_shift;
+    size_t   cu_bytes    = (size_t)cu_clusters * clus_size;
+
+    ntfs_runlist_t orig_rl, all_old_rl, all_new_rl;
+    ntfs_runlist_init(&all_old_rl);
+    ntfs_runlist_init(&all_new_rl);
+    ntfs_err_t err = clone_runlist(&attr->runlist, &orig_rl);
+    if (err != NTFS_OK) {
+        return err;
+    }
+    uint64_t orig_alloc = attr->allocated_size;
+    uint64_t orig_data  = attr->data_size;
+    uint64_t orig_init  = attr->initialized_size;
+    uint64_t orig_comp  = attr->compressed_size;
+
+    if (new_size == 0) {
+        for (size_t i = 0; i < attr->runlist.count && err == NTFS_OK; ++i) {
+            if (attr->runlist.runs[i].lcn != NTFS_LCN_HOLE) {
+                err = ntfs_runlist_append(&all_old_rl, attr->runlist.runs[i].vcn,
+                                          attr->runlist.runs[i].lcn,
+                                          attr->runlist.runs[i].len);
+            }
+        }
+        if (err == NTFS_OK) {
+            err = ntfs_runlist_truncate(&attr->runlist, 0);
+        }
+        if (err == NTFS_OK) {
+            attr->allocated_size   = 0;
+            attr->data_size        = 0;
+            attr->initialized_size = 0;
+            attr->compressed_size  = 0;
+            err = ntfs_attr_persist_nonresident(attr);
+        }
+    } else if (new_size >= attr->data_size) {
+        /* Extend: pad with sparse CUs up to CU-aligned new_size; keep initialized_size unchanged */
+        uint64_t need_cus  = (new_size + cu_bytes - 1u) / cu_bytes;
+        uint64_t need_vcns = need_cus * cu_clusters;
+        uint64_t cur_vcns  = ntfs_runlist_total_clusters(&attr->runlist);
+        if (need_vcns > cur_vcns) {
+            err = ntfs_runlist_append(&attr->runlist, (ntfs_vcn_t)cur_vcns,
+                                      NTFS_LCN_HOLE, need_vcns - cur_vcns);
+        }
+        if (err == NTFS_OK) {
+            attr->data_size       = new_size;
+            attr->allocated_size  = ntfs_runlist_total_clusters(&attr->runlist) * clus_size;
+            attr->compressed_size = ntfs_runlist_physical_clusters(&attr->runlist) * clus_size;
+            err = ntfs_attr_persist_nonresident(attr);
+        }
+    } else {
+        /* Shrink: collect clusters strictly past final CU, RMW-zero tail of final CU */
+        uint64_t final_cu   = (new_size - 1u) / cu_bytes;
+        uint64_t keep_vcns  = (final_cu + 1u) * cu_clusters;
+        size_t   tail_in_cu = (size_t)(new_size % cu_bytes);
+
+        for (size_t i = 0; i < attr->runlist.count && err == NTFS_OK; ++i) {
+            const ntfs_run_t *r = &attr->runlist.runs[i];
+            if (r->lcn == NTFS_LCN_HOLE) {
+                continue;
+            }
+            uint64_t r_start = (uint64_t)r->vcn;
+            uint64_t r_end   = r_start + r->len;
+            if (r_end > keep_vcns) {
+                uint64_t cut_start = (r_start < keep_vcns) ? keep_vcns : r_start;
+                uint64_t cut_off   = cut_start - r_start;
+                err = ntfs_runlist_append(&all_old_rl, (ntfs_vcn_t)cut_start,
+                                          r->lcn + (ntfs_lcn_t)cut_off,
+                                          r_end - cut_start);
+            }
+        }
+
+        if (err == NTFS_OK) {
+            err = ntfs_runlist_truncate(&attr->runlist, keep_vcns);
+        }
+
+        if (err == NTFS_OK && tail_in_cu != 0) {
+            uint8_t *cu_buf   = (uint8_t *)malloc(cu_bytes);
+            uint8_t *comp_buf = (uint8_t *)malloc(cu_bytes + 64u);
+            if (cu_buf == NULL || comp_buf == NULL) {
+                err = NTFS_ERR_NOMEM;
+            } else {
+                err = read_cu_from_disk(attr, final_cu, cu_clusters, cu_buf);
+                if (err == NTFS_OK) {
+                    memset(cu_buf + tail_in_cu, 0, cu_bytes - tail_in_cu);
+                    err = write_single_cu(attr, final_cu, cu_clusters, cu_buf, comp_buf,
+                                          &all_old_rl, &all_new_rl);
+                }
+            }
+            free(cu_buf);
+            free(comp_buf);
+        }
+
+        if (err == NTFS_OK) {
+            attr->data_size = new_size;
+            if (attr->initialized_size > new_size) {
+                attr->initialized_size = new_size;
+            }
+            attr->allocated_size  = ntfs_runlist_total_clusters(&attr->runlist) * clus_size;
+            attr->compressed_size = ntfs_runlist_physical_clusters(&attr->runlist) * clus_size;
+            if (vol->alloc != NULL) {
+                err = ntfs_alloc_flush(vol->alloc);
+            }
+            if (err == NTFS_OK) {
+                err = ntfs_attr_persist_nonresident(attr);
+            }
+        }
+    }
+
+    if (err == NTFS_OK) {
+        if (vol->alloc != NULL && all_old_rl.count > 0) {
+            (void)ntfs_free_clusters(vol->alloc, &all_old_rl);
+        }
+    } else {
+        if (vol->alloc != NULL && all_new_rl.count > 0) {
+            (void)ntfs_free_clusters(vol->alloc, &all_new_rl);
+        }
+        ntfs_runlist_free(&attr->runlist);
+        attr->runlist          = orig_rl;
+        ntfs_runlist_init(&orig_rl);
+        attr->allocated_size   = orig_alloc;
+        attr->data_size        = orig_data;
+        attr->initialized_size = orig_init;
+        attr->compressed_size  = orig_comp;
+    }
+
+    ntfs_runlist_free(&orig_rl);
+    ntfs_runlist_free(&all_old_rl);
+    ntfs_runlist_free(&all_new_rl);
     return err;
 }
 
@@ -790,7 +950,7 @@ static inline uint32_t xpress_bs_peek(const xpress_bs_t *bs, uint32_t n) {
 static inline void xpress_bs_drop(xpress_bs_t *bs, uint32_t n) {
     bs->buf  <<= n;
     bs->bits  -= (int32_t)n;
-    if (bs->bits <= 16) {
+    if (bs->bits < 16) {
         if (bs->pos + 2u <= bs->src_len) {
             uint32_t w = ntfs_le16(bs->src + bs->pos);
             bs->pos += 2u;
@@ -1570,11 +1730,21 @@ ntfs_err_t ntfs_wof_decompress_on_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no
         off += want;
     }
     free(buf);
-    ntfs_attr_close(&data_attr);
     if (err != NTFS_OK) {
+        /* Roll back partially written unnamed $DATA clusters; original WOF file stays intact */
+        (void)ntfs_attr_truncate(&data_attr, 0);
+        ntfs_attr_close(&data_attr);
         return err;
     }
+    ntfs_attr_close(&data_attr);
 
+    /* Barrier 1: Flush $Bitmap AND data/MFT BEFORE removing $REPARSE_POINT */
+    if (vol->alloc != NULL) {
+        err = ntfs_alloc_flush(vol->alloc);
+        if (err != NTFS_OK) {
+            return err;
+        }
+    }
     err = ntfs_io_sync(vol->io);
     if (err != NTFS_OK) {
         return err;
@@ -1586,7 +1756,7 @@ ntfs_err_t ntfs_wof_decompress_on_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no
         return err;
     }
 
-    /* Step 3: Free clusters of WofCompressedData ADS and delete its attribute */
+    /* Step 3: Free clusters of WofCompressedData ADS and delete its attribute (base + ext FRSs) */
     ntfs_attr_handle_t wof_attr;
     if (ntfs_attr_open(vol, mft_no, NTFS_AT_DATA, NTFS_WOF_ADS_UTF16LE, 17, &wof_attr) == NTFS_OK) {
         (void)ntfs_attr_truncate(&wof_attr, 0);
@@ -1608,7 +1778,64 @@ ntfs_err_t ntfs_wof_decompress_on_write(ntfs_volume_t *vol, ntfs_mft_no_t mft_no
             }
         }
     }
+    /* If $ATTRIBUTE_LIST exists, also remove WofCompressedData from any extension FRS & AL */
+    ntfs_attr_handle_t al_attr;
+    if (ntfs_attr_open(vol, mft_no, NTFS_AT_ATTRIBUTE_LIST, NULL, 0, &al_attr) == NTFS_OK &&
+        al_attr.data_size > 0 && al_attr.data_size <= 256u * 1024u) {
+        size_t al_len = (size_t)al_attr.data_size;
+        uint8_t *al_buf = (uint8_t *)malloc(al_len);
+        uint8_t *new_al = (uint8_t *)malloc(al_len);
+        if (al_buf != NULL && new_al != NULL) {
+            size_t got = 0;
+            if (ntfs_attr_pread(&al_attr, al_buf, al_len, 0, &got) == NTFS_OK) {
+                size_t pos = 0, out_pos = 0;
+                bool al_changed = false;
+                while (pos + 26u <= got) {
+                    uint32_t etype = ntfs_le32(al_buf + pos);
+                    uint16_t elen  = ntfs_le16(al_buf + pos + 4u);
+                    uint8_t  enlen = al_buf[pos + 6u];
+                    uint8_t  enoff = al_buf[pos + 7u];
+                    if (elen < 26u || pos + elen > got) {
+                        break;
+                    }
+                    bool is_wof_ads = (etype == NTFS_AT_DATA && enlen == 17u &&
+                                       (size_t)enoff + 34u <= elen &&
+                                       memcmp(al_buf + pos + enoff, NTFS_WOF_ADS_UTF16LE, 34u) == 0);
+                    if (is_wof_ads) {
+                        ntfs_mft_no_t ext_no = NTFS_MFT_NO(ntfs_le64(al_buf + pos + 16u));
+                        if (ext_no != mft_no && ntfs_mft_read_record(vol, ext_no, frs) == NTFS_OK) {
+                            ntfs_attr_hdr_t eah;
+                            size_t eaoff = 0;
+                            if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_DATA,
+                                                   NTFS_WOF_ADS_UTF16LE, 17, &eah, &eaoff) == NTFS_OK) {
+                                if (ntfs_frs_delete_attr_at(frs, frs_size, eaoff) == NTFS_OK) {
+                                    (void)ntfs_mft_write_record(vol, ext_no, frs);
+                                }
+                            }
+                        }
+                        al_changed = true;
+                    } else {
+                        memcpy(new_al + out_pos, al_buf + pos, elen);
+                        out_pos += elen;
+                    }
+                    pos += elen;
+                }
+                if (al_changed) {
+                    size_t wr = 0;
+                    if (ntfs_attr_truncate(&al_attr, out_pos) == NTFS_OK && out_pos > 0) {
+                        (void)ntfs_attr_pwrite(&al_attr, new_al, out_pos, 0, &wr);
+                    }
+                }
+            }
+        }
+        free(al_buf);
+        free(new_al);
+        ntfs_attr_close(&al_attr);
+    }
     free(frs);
 
+    if (vol->alloc != NULL) {
+        (void)ntfs_alloc_flush(vol->alloc);
+    }
     return ntfs_io_sync(vol->io);
 }

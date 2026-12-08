@@ -177,14 +177,6 @@ ntfs_err_t ntfs_runlist_decode(const uint8_t *mp, size_t mp_len,
     return NTFS_OK;
 }
 
-static size_t minimal_u64_bytes(uint64_t v) {
-    size_t n = 1u;
-    while (n < 8u && (v >> (n * 8u)) != 0u) {
-        n++;
-    }
-    return n;
-}
-
 static size_t minimal_s64_bytes(int64_t v) {
     for (size_t n = 1u; n < 8u; ++n) {
         int64_t min_v = -(1LL << (n * 8u - 1u));
@@ -194,6 +186,45 @@ static size_t minimal_s64_bytes(int64_t v) {
         }
     }
     return 8u;
+}
+
+static ntfs_err_t emit_mp_entry(uint8_t *out_buf, size_t out_cap, size_t *pos,
+                                uint64_t run_len, ntfs_lcn_t lcn,
+                                ntfs_lcn_t *prev_lcn) {
+    if (run_len == 0u || run_len > (uint64_t)INT64_MAX) {
+        return NTFS_ERR_INVAL;
+    }
+
+    /* Windows ntfs.sys / chkdsk.exe / ntfs-3g sign-extend run length, so MSB must be 0 */
+    size_t len_size = minimal_s64_bytes((int64_t)run_len);
+    size_t off_size = 0u;
+    int64_t delta = 0;
+
+    if (lcn != NTFS_LCN_HOLE) {
+        if (lcn < 0) {
+            return NTFS_ERR_INVAL;
+        }
+        int64_t neg_prev = -(*prev_lcn);
+        if (!ntfs_add_s64(lcn, neg_prev, &delta)) {
+            return NTFS_ERR_OVERFLOW;
+        }
+        off_size = minimal_s64_bytes(delta);
+        *prev_lcn = lcn;
+    }
+
+    size_t entry_bytes = 1u + len_size + off_size;
+    if (out_buf != NULL && ntfs_range_ok(*pos, entry_bytes, out_cap)) {
+        out_buf[*pos] = (uint8_t)((off_size << 4u) | len_size);
+        for (size_t b = 0; b < len_size; ++b) {
+            out_buf[*pos + 1u + b] = (uint8_t)((run_len >> (b * 8u)) & 0xFFu);
+        }
+        uint64_t udelta = (uint64_t)delta;
+        for (size_t b = 0; b < off_size; ++b) {
+            out_buf[*pos + 1u + len_size + b] = (uint8_t)((udelta >> (b * 8u)) & 0xFFu);
+        }
+    }
+    *pos += entry_bytes;
+    return NTFS_OK;
 }
 
 ntfs_err_t ntfs_runlist_encode(const ntfs_runlist_t *rl,
@@ -209,42 +240,45 @@ ntfs_err_t ntfs_runlist_encode(const ntfs_runlist_t *rl,
 
     ntfs_lcn_t prev_lcn = 0;
     size_t pos = 0;
+    ntfs_vcn_t expected_vcn = 0;
+
+    if (run_count > 0u) {
+        if (start_idx == 0u && rl->runs[0].vcn > 0) {
+            /* Emit leading sparse hole from VCN 0 to runs[0].vcn */
+            ntfs_err_t err = emit_mp_entry(out_buf, out_cap, &pos,
+                                           (uint64_t)rl->runs[0].vcn,
+                                           NTFS_LCN_HOLE, &prev_lcn);
+            if (err != NTFS_OK) {
+                return err;
+            }
+        }
+        expected_vcn = rl->runs[start_idx].vcn;
+    }
 
     for (size_t i = 0; i < run_count; ++i) {
         const ntfs_run_t *r = &rl->runs[start_idx + i];
-        if (r->len == 0u) {
-            return NTFS_ERR_INVAL;
+        if (r->len == 0u || r->vcn < expected_vcn) {
+            return NTFS_ERR_CORRUPT;
         }
-
-        size_t len_size = minimal_u64_bytes(r->len);
-        size_t off_size = 0u;
-        int64_t delta = 0;
-
-        if (r->lcn != NTFS_LCN_HOLE) {
-            if (r->lcn < 0) {
-                return NTFS_ERR_INVAL;
-            }
-            /* Compute delta = r->lcn - prev_lcn safely */
-            int64_t neg_prev = -prev_lcn;
-            if (!ntfs_add_s64(r->lcn, neg_prev, &delta)) {
-                return NTFS_ERR_OVERFLOW;
-            }
-            off_size = minimal_s64_bytes(delta);
-            prev_lcn = r->lcn;
-        }
-
-        size_t entry_bytes = 1u + len_size + off_size;
-        if (out_buf != NULL && ntfs_range_ok(pos, entry_bytes, out_cap)) {
-            out_buf[pos] = (uint8_t)((off_size << 4u) | len_size);
-            for (size_t b = 0; b < len_size; ++b) {
-                out_buf[pos + 1u + b] = (uint8_t)((r->len >> (b * 8u)) & 0xFFu);
-            }
-            uint64_t udelta = (uint64_t)delta;
-            for (size_t b = 0; b < off_size; ++b) {
-                out_buf[pos + 1u + len_size + b] = (uint8_t)((udelta >> (b * 8u)) & 0xFFu);
+        if (r->vcn > expected_vcn) {
+            /* Bridge VCN gap with a sparse hole run */
+            ntfs_err_t err = emit_mp_entry(out_buf, out_cap, &pos,
+                                           (uint64_t)(r->vcn - expected_vcn),
+                                           NTFS_LCN_HOLE, &prev_lcn);
+            if (err != NTFS_OK) {
+                return err;
             }
         }
-        pos += entry_bytes;
+        ntfs_err_t err = emit_mp_entry(out_buf, out_cap, &pos,
+                                       r->len, r->lcn, &prev_lcn);
+        if (err != NTFS_OK) {
+            return err;
+        }
+        int64_t next_vcn = 0;
+        if (!ntfs_add_s64(r->vcn, (int64_t)r->len, &next_vcn)) {
+            return NTFS_ERR_OVERFLOW;
+        }
+        expected_vcn = next_vcn;
     }
 
     /* Terminating 0x00 byte */
@@ -354,6 +388,25 @@ ntfs_err_t ntfs_runlist_truncate(ntfs_runlist_t *rl, uint64_t new_total_clusters
     return NTFS_OK;
 }
 
+static ntfs_err_t append_with_gap_bridge(ntfs_runlist_t *rl, ntfs_vcn_t vcn,
+                                         ntfs_lcn_t lcn, uint64_t len) {
+    if (rl->count > 0u) {
+        const ntfs_run_t *prev = &rl->runs[rl->count - 1u];
+        int64_t prev_end = 0;
+        if (!ntfs_add_s64(prev->vcn, (int64_t)prev->len, &prev_end)) {
+            return NTFS_ERR_OVERFLOW;
+        }
+        if (vcn > prev_end) {
+            ntfs_err_t err = ntfs_runlist_append(rl, prev_end, NTFS_LCN_HOLE,
+                                                 (uint64_t)(vcn - prev_end));
+            if (err != NTFS_OK) {
+                return err;
+            }
+        }
+    }
+    return ntfs_runlist_append(rl, vcn, lcn, len);
+}
+
 ntfs_err_t ntfs_runlist_merge(ntfs_runlist_t *dst, const ntfs_runlist_t *src) {
     if (dst == NULL || src == NULL) {
         return NTFS_ERR_INVAL;
@@ -376,7 +429,7 @@ ntfs_err_t ntfs_runlist_merge(ntfs_runlist_t *dst, const ntfs_runlist_t *src) {
     while (i < dst->count || j < src->count) {
         if (i >= dst->count) {
             const ntfs_run_t *s = &src->runs[j++];
-            err = ntfs_runlist_append(&merged, s->vcn, s->lcn, s->len);
+            err = append_with_gap_bridge(&merged, s->vcn, s->lcn, s->len);
             if (err != NTFS_OK) {
                 ntfs_runlist_free(&merged);
                 return err;
@@ -391,7 +444,7 @@ ntfs_err_t ntfs_runlist_merge(ntfs_runlist_t *dst, const ntfs_runlist_t *src) {
         ntfs_lcn_t d_lcn = (d->lcn == NTFS_LCN_HOLE) ? NTFS_LCN_HOLE : (d->lcn + dst_off);
 
         if (j >= src->count) {
-            err = ntfs_runlist_append(&merged, d_start, d_lcn, d_rem);
+            err = append_with_gap_bridge(&merged, d_start, d_lcn, d_rem);
             if (err != NTFS_OK) {
                 ntfs_runlist_free(&merged);
                 return err;
@@ -407,7 +460,7 @@ ntfs_err_t ntfs_runlist_merge(ntfs_runlist_t *dst, const ntfs_runlist_t *src) {
 
         if (s_end <= d_start) {
             /* src run completely before current dst slice */
-            err = ntfs_runlist_append(&merged, s->vcn, s->lcn, s->len);
+            err = append_with_gap_bridge(&merged, s->vcn, s->lcn, s->len);
             if (err != NTFS_OK) {
                 ntfs_runlist_free(&merged);
                 return err;
@@ -415,7 +468,7 @@ ntfs_err_t ntfs_runlist_merge(ntfs_runlist_t *dst, const ntfs_runlist_t *src) {
             j++;
         } else if (d_end <= s_start) {
             /* dst slice completely before src run */
-            err = ntfs_runlist_append(&merged, d_start, d_lcn, d_rem);
+            err = append_with_gap_bridge(&merged, d_start, d_lcn, d_rem);
             if (err != NTFS_OK) {
                 ntfs_runlist_free(&merged);
                 return err;
@@ -426,7 +479,7 @@ ntfs_err_t ntfs_runlist_merge(ntfs_runlist_t *dst, const ntfs_runlist_t *src) {
             /* Overlap: emit any leading portion of dst before s_start */
             if (d_start < s_start) {
                 uint64_t lead = (uint64_t)(s_start - d_start);
-                err = ntfs_runlist_append(&merged, d_start, d_lcn, lead);
+                err = append_with_gap_bridge(&merged, d_start, d_lcn, lead);
                 if (err != NTFS_OK) {
                     ntfs_runlist_free(&merged);
                     return err;
@@ -434,7 +487,7 @@ ntfs_err_t ntfs_runlist_merge(ntfs_runlist_t *dst, const ntfs_runlist_t *src) {
                 dst_off += (ntfs_vcn_t)lead;
             }
             /* Emit src run (overwriting overlapping dst portion) */
-            err = ntfs_runlist_append(&merged, s->vcn, s->lcn, s->len);
+            err = append_with_gap_bridge(&merged, s->vcn, s->lcn, s->len);
             if (err != NTFS_OK) {
                 ntfs_runlist_free(&merged);
                 return err;
@@ -464,14 +517,11 @@ ntfs_err_t ntfs_runlist_merge(ntfs_runlist_t *dst, const ntfs_runlist_t *src) {
 }
 
 uint64_t ntfs_runlist_total_clusters(const ntfs_runlist_t *rl) {
-    if (rl == NULL) {
+    if (rl == NULL || rl->count == 0u) {
         return 0;
     }
-    uint64_t total = 0;
-    for (size_t i = 0; i < rl->count; ++i) {
-        total += rl->runs[i].len;
-    }
-    return total;
+    const ntfs_run_t *last = &rl->runs[rl->count - 1u];
+    return (uint64_t)last->vcn + last->len;
 }
 
 uint64_t ntfs_runlist_physical_clusters(const ntfs_runlist_t *rl) {

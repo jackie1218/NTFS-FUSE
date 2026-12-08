@@ -90,6 +90,16 @@ typedef bool (*ntfs_dir_enum_cb)(ntfs_mft_ref_t ref, const ntfs_file_name_t *fn,
 ntfs_err_t ntfs_dir_enum(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                          uint64_t start_cookie, ntfs_dir_enum_cb cb, void *ctx);
 
+/*
+ * Key-based directory enumeration resume: yields entries strictly greater than
+ * after_name_utf16le (using $I30 collation), or from the beginning if NULL/0.
+ * Stable across concurrent unlink/create so rm -rf / tar never skip live files.
+ */
+ntfs_err_t ntfs_dir_enum_after(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
+                               const uint8_t *after_name_utf16le,
+                               size_t after_name_chars,
+                               ntfs_dir_enum_cb cb, void *ctx);
+
 /* Insert a $FILE_NAME entry into directory $I30 (handles root promotion & B+ tree splits). */
 ntfs_err_t ntfs_dir_insert(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                            ntfs_mft_ref_t file_ref, const ntfs_file_name_t *fn,

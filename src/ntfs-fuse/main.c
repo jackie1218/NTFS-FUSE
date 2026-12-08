@@ -12,6 +12,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void main_reclaim_pending_cb(ntfs_mft_no_t mft_no, void *user) {
+    ntfs_volume_t *vol = (ntfs_volume_t *)user;
+    if (vol != NULL && !vol->opts.read_only) {
+        (void)ntfs_op_reclaim_inode(vol, mft_no);
+    }
+}
+
 int main(int argc, char *argv[]) {
     ntfs_fuse_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -137,6 +144,10 @@ cleanup_tables:
         ctx.fhs_ready = false;
     }
     if (ctx.inodes_ready) {
+        if (ctx.vol != NULL) {
+            ntfs_inode_drain_pending_reclaim(&ctx.inodes,
+                                             main_reclaim_pending_cb, ctx.vol);
+        }
         ntfs_inode_table_destroy(&ctx.inodes);
         ctx.inodes_ready = false;
     }

@@ -395,23 +395,14 @@ static ntfs_err_t verify_core_system_files(chkdsk_ctx_t *ctx) {
             }
         }
         if (upcase_bad) {
-            bool fixed = false;
             ntfs_upcase_init_default(&ctx->vol->upcase);
             if (ctx->opts.fix) {
-                uint8_t *raw = (uint8_t *)malloc(NTFS_UPCASE_BYTES);
-                if (raw != NULL) {
-                    ntfs_upcase_serialize(&ctx->vol->upcase, raw);
-                    size_t written = 0;
-                    if (ntfs_attr_truncate(&upcase_attr, NTFS_UPCASE_BYTES) == NTFS_OK &&
-                        ntfs_attr_pwrite(&upcase_attr, raw, NTFS_UPCASE_BYTES, 0, &written) == NTFS_OK &&
-                        written == NTFS_UPCASE_BYTES) {
-                        fixed = true;
-                    }
-                    free(raw);
-                }
+                /* Defer on-disk $UpCase rewrite until after Stage 1 verifies $Bitmap & initializes vol->alloc */
+                ctx->need_upcase_repair = true;
+            } else {
+                chkdsk_add_finding(ctx, 0, CHKDSK_SEV_ERROR, false, NTFS_MFT_UPCASE,
+                                   "$UpCase table is corrupt or wrong length; using canonical NTFS 3.1 table in memory.");
             }
-            chkdsk_add_finding(ctx, 0, CHKDSK_SEV_ERROR, fixed, NTFS_MFT_UPCASE,
-                               "$UpCase table is corrupt or wrong length; using canonical NTFS 3.1 table.");
         }
         ntfs_attr_close(&upcase_attr);
     } else {
@@ -535,6 +526,7 @@ ntfs_err_t chkdsk_preflight(chkdsk_ctx_t *ctx, bool *out_early_exit) {
 
         ntfs_journal_t *j = NULL;
         ntfs_err_t jerr = ntfs_journal_open(ctx->vol, &j);
+        bool attempted_replay = false;
         if (jerr == NTFS_OK && j != NULL) {
             ntfs_journal_status_t st;
             if (ntfs_journal_get_status(j, &st) == NTFS_OK) {
@@ -542,15 +534,10 @@ ntfs_err_t chkdsk_preflight(chkdsk_ctx_t *ctx, bool *out_early_exit) {
                     ctx->opts.replay_mode != CHKDSK_REPLAY_NO) {
                     uint64_t redone = 0;
                     uint64_t undone = 0;
+                    attempted_replay = true;
                     ntfs_err_t rerr = ntfs_journal_recover(j, &redone, &undone);
                     if (rerr == NTFS_OK) {
                         ctx->log_replayed = true;
-                        if (ctx->vol->mft_cache != NULL) {
-                            ntfs_mft_cache_invalidate_all(ctx->vol->mft_cache);
-                        }
-                        if (ctx->vol->indx_cache != NULL) {
-                            ntfs_indx_cache_invalidate_all(ctx->vol->indx_cache);
-                        }
                         chkdsk_report_progress(ctx,
                             "Replayed $LogFile before verification (redone=%llu, undone=%llu).",
                             (unsigned long long)redone, (unsigned long long)undone);
@@ -566,6 +553,28 @@ ntfs_err_t chkdsk_preflight(chkdsk_ctx_t *ctx, bool *out_early_exit) {
             chkdsk_add_finding(ctx, 0, CHKDSK_SEV_MINOR, false, NTFS_MFT_LOGFILE,
                                "$LogFile could not be parsed (%s); skipping replay.",
                                ntfs_strerror(jerr));
+        }
+
+        /* Re-open volume after any replay attempt to refresh mft_runlist, mft_record_count, mftmirr_runlist, vol_info */
+        if (attempted_replay) {
+            ctx->vol->opts.read_only = true;
+            (void)ntfs_volume_close(ctx->vol);
+            ctx->vol = NULL;
+            ntfs_mount_opts_t reopen_opts;
+            ntfs_mount_opts_default(&reopen_opts);
+            reopen_opts.read_only = !ctx->opts.fix;
+            reopen_opts.recover = false;
+            reopen_opts.allow_dirty_ro = true;
+            reopen_opts.skip_journal = true;
+            reopen_opts.skip_alloc = true;
+            err = ntfs_volume_open_io(ctx->active_io, false, &reopen_opts, &ctx->vol);
+            if (err != NTFS_OK) {
+                chkdsk_add_finding(ctx, 0, CHKDSK_SEV_FATAL, false, NTFS_MFT_MFT,
+                                   "Failed to reload volume after $LogFile replay: %s",
+                                   ntfs_strerror(err));
+                return err;
+            }
+            ctx->boot = ctx->vol->boot;
         }
     }
 

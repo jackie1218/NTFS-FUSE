@@ -48,6 +48,8 @@ ntfs_err_t ntfs_lznt1_pread(ntfs_attr_handle_t *attr, void *buf, size_t len,
 ntfs_err_t ntfs_lznt1_pwrite(ntfs_attr_handle_t *attr, const void *buf, size_t len,
                              uint64_t offset, size_t *out_written);
 
+ntfs_err_t ntfs_lznt1_truncate(ntfs_attr_handle_t *attr, uint64_t new_size);
+
 /* Low-level MS-XCA XPRESS Huffman & LZX chunk decompressors (for WOF) */
 ntfs_err_t ntfs_xpress_huff_decompress(const uint8_t *src, size_t src_len,
                                        uint8_t *dst, size_t expected_out_len);

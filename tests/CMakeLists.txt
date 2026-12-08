@@ -1,0 +1,73 @@
+# ==============================================================================
+# NTFS-FUSE2 4-Tier Test & Benchmark Suite
+# ==============================================================================
+
+# Tier 1: Shared test harness, image builder & fault-injection library
+add_library(ntfs_test_common STATIC
+    common/test_img.c
+    common/fault_io.c
+)
+target_include_directories(ntfs_test_common PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+target_link_libraries(ntfs_test_common
+    PUBLIC  ntfs::libntfs
+    PRIVATE ntfs_compile_opts
+)
+
+# Tier 2: Comprehensive C17 Unit Tests
+function(ntfs_add_unit_test target src test_name)
+    add_executable(${target} ${src})
+    target_link_libraries(${target} PRIVATE
+        ntfs_test_common
+        ntfs::libntfs
+        ntfs_compile_opts
+    )
+    add_test(NAME ${test_name} COMMAND ${target})
+    set_tests_properties(${test_name} PROPERTIES LABELS "unit")
+endfunction()
+
+ntfs_add_unit_test(test_core      unit/test_core.c      unit.core)
+ntfs_add_unit_test(test_index_sec unit/test_index_sec.c unit.index_sec)
+ntfs_add_unit_test(test_runtime   unit/test_runtime.c   unit.runtime)
+
+# Tier 3: ntfs-chkdsk Corruption Injection & Repair E2E Suite
+add_executable(ntfs_corrupt chkdsk/ntfs_corrupt.c)
+target_link_libraries(ntfs_corrupt PRIVATE
+    ntfs_test_common
+    ntfs::libntfs
+    ntfs_compile_opts
+)
+
+if(TARGET ntfs-chkdsk)
+    add_test(NAME chkdsk.e2e
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/chkdsk/test_chkdsk.sh
+                $<TARGET_FILE:ntfs-chkdsk>
+                $<TARGET_FILE:ntfs_corrupt>
+    )
+    set_tests_properties(chkdsk.e2e PROPERTIES LABELS "chkdsk")
+endif()
+
+# Tier 4a & 4b: Live /dev/fuse Integration & ntfs-3g Interop Tests
+if(TARGET ntfs-fuse AND TARGET ntfs-chkdsk)
+    add_test(NAME fuse.live
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/fuse/test_fuse.sh
+                $<TARGET_FILE:ntfs-fuse>
+                $<TARGET_FILE:ntfs-chkdsk>
+    )
+    set_tests_properties(fuse.live PROPERTIES LABELS "fuse")
+
+    add_test(NAME interop.ntfs3g
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/interop/test_interop.sh
+                $<TARGET_FILE:ntfs-fuse>
+                $<TARGET_FILE:ntfs-chkdsk>
+    )
+    set_tests_properties(interop.ntfs3g PROPERTIES LABELS "interop")
+endif()
+
+# Tier 4c: Performance Benchmark Binary (LZNT1 microbench + shell suite)
+add_executable(bench_lznt1 bench/bench_lznt1.c)
+target_link_libraries(bench_lznt1 PRIVATE
+    ntfs::libntfs
+    ntfs_compile_opts
+)

@@ -156,4 +156,8 @@ if(NTFS_BUILD_TESTS)
     )
     add_test(NAME unit.foundation COMMAND test_foundation)
     set_tests_properties(unit.foundation PROPERTIES LABELS "unit")
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+        add_subdirectory(tests)
+    endif()
 endif()

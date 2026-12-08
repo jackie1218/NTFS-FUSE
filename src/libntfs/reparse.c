@@ -1,3 +1,620 @@
+/*
+ * reparse.c - NTFS Reparse Point Codecs ($REPARSE_POINT 0xC0) & $R Index Sync
+ *
+ * Implements Win32 symlinks, junctions/mount points, WSL symlinks & special
+ * files, WOF, cloud tags, and $Extend\$Reparse synchronization per
+ * docs/spec/ntfs-core.md §5.4.
+ */
+
 #include "ntfs/reparse.h"
 
-typedef int ntfs_stub_reparse_t;
+#include "ntfs/alloc.h"
+#include "ntfs/attr.h"
+#include "ntfs/endian.h"
+#include "ntfs/extend.h"
+#include "ntfs/index.h"
+#include "ntfs/mft.h"
+#include "ntfs/name.h"
+#include "ntfs/volume.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define NTFS_REPARSE_MAX_LEN 16384u
+
+/* ==========================================================================
+ * Path Translation Helpers (Windows NT/Win32 <-> POSIX)
+ * ========================================================================== */
+
+static void translate_win_to_posix(const char *src, size_t src_len,
+                                   bool is_relative,
+                                   char *dst, size_t dst_cap, size_t *out_len) {
+    char tmp[4096];
+    size_t n = src_len < sizeof(tmp) - 1u ? src_len : sizeof(tmp) - 1u;
+    for (size_t i = 0; i < n; ++i) {
+        tmp[i] = (src[i] == '\\') ? '/' : src[i];
+    }
+    tmp[n] = '\0';
+
+    const char *p = tmp;
+    size_t plen   = n;
+
+    if (!is_relative) {
+        /* Strip leading "/??/" or "//?/" NT device prefix */
+        if (plen >= 4u &&
+            ((p[0] == '/' && p[1] == '?' && p[2] == '?' && p[3] == '/') ||
+             (p[0] == '/' && p[1] == '/' && p[2] == '?' && p[3] == '/'))) {
+            p += 4u;
+            plen -= 4u;
+        }
+        /* Strip drive letter "X:" if followed by '/' (e.g. "C:/foo" -> "/foo") */
+        if (plen >= 3u &&
+            ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+            p[1] == ':' && p[2] == '/') {
+            p += 2u;
+            plen -= 2u;
+        }
+    }
+
+    size_t copy_len = plen < (dst_cap - 1u) ? plen : (dst_cap - 1u);
+    memcpy(dst, p, copy_len);
+    dst[copy_len] = '\0';
+    if (out_len) {
+        *out_len = copy_len;
+    }
+}
+
+/* ==========================================================================
+ * Reparse Point Parser
+ * ========================================================================== */
+
+ntfs_err_t ntfs_reparse_parse(const uint8_t *raw, size_t raw_len,
+                              ntfs_reparse_info_t *out) {
+    if (!raw || !out || raw_len < 8u || raw_len > NTFS_REPARSE_MAX_LEN) {
+        return NTFS_ERR_CORRUPT;
+    }
+    memset(out, 0, sizeof(*out));
+
+    uint32_t tag      = ntfs_le32(raw + 0x00);
+    uint16_t data_len = ntfs_le16(raw + 0x04);
+    if (tag == 0u) {
+        return NTFS_ERR_CORRUPT;
+    }
+
+    bool   is_ms    = (tag & NTFS_REPARSE_TAG_MICROSOFT) != 0u;
+    size_t hdr_size = is_ms ? 8u : 24u;
+    if (!ntfs_range_ok(hdr_size, data_len, raw_len)) {
+        return NTFS_ERR_CORRUPT;
+    }
+
+    out->tag         = tag;
+    out->data_length = data_len;
+
+    const uint8_t *payload = raw + hdr_size;
+
+    switch (tag) {
+    case NTFS_REPARSE_TAG_SYMLINK: {
+        if (data_len < 12u) {
+            return NTFS_ERR_CORRUPT;
+        }
+        uint16_t sub_off = ntfs_le16(payload + 0x00);
+        uint16_t sub_len = ntfs_le16(payload + 0x02);
+        uint16_t prt_off = ntfs_le16(payload + 0x04);
+        uint16_t prt_len = ntfs_le16(payload + 0x06);
+        uint32_t flags   = ntfs_le32(payload + 0x08);
+
+        const uint8_t *pbuf = payload + 0x0C;
+        size_t         plen = (size_t)data_len - 12u;
+
+        if ((sub_off & 1u) != 0u || (sub_len & 1u) != 0u ||
+            !ntfs_range_ok(sub_off, sub_len, plen)) {
+            return NTFS_ERR_CORRUPT;
+        }
+        if ((prt_off & 1u) != 0u || (prt_len & 1u) != 0u ||
+            !ntfs_range_ok(prt_off, prt_len, plen)) {
+            return NTFS_ERR_CORRUPT;
+        }
+
+        out->symlink_flags = flags;
+        const uint8_t *src_u16 = (sub_len > 0) ? (pbuf + sub_off) : (pbuf + prt_off);
+        size_t src_chars       = (sub_len > 0) ? (sub_len / 2u) : (prt_len / 2u);
+
+        char utf8_tmp[4096];
+        size_t utf8_len = 0;
+        ntfs_err_t err = ntfs_utf16le_to_utf8(src_u16, src_chars,
+                                              utf8_tmp, sizeof(utf8_tmp), &utf8_len);
+        if (err != NTFS_OK) {
+            return err;
+        }
+        bool is_rel = (flags & NTFS_SYMLINK_FLAG_RELATIVE) != 0u;
+        translate_win_to_posix(utf8_tmp, utf8_len, is_rel,
+                               out->target_utf8, sizeof(out->target_utf8),
+                               &out->target_len);
+        return NTFS_OK;
+    }
+
+    case NTFS_REPARSE_TAG_MOUNT_POINT: {
+        if (data_len < 8u) {
+            return NTFS_ERR_CORRUPT;
+        }
+        uint16_t sub_off = ntfs_le16(payload + 0x00);
+        uint16_t sub_len = ntfs_le16(payload + 0x02);
+        uint16_t prt_off = ntfs_le16(payload + 0x04);
+        uint16_t prt_len = ntfs_le16(payload + 0x06);
+
+        const uint8_t *pbuf = payload + 0x08;
+        size_t         plen = (size_t)data_len - 8u;
+
+        if ((sub_off & 1u) != 0u || (sub_len & 1u) != 0u ||
+            !ntfs_range_ok(sub_off, sub_len, plen)) {
+            return NTFS_ERR_CORRUPT;
+        }
+        if ((prt_off & 1u) != 0u || (prt_len & 1u) != 0u ||
+            !ntfs_range_ok(prt_off, prt_len, plen)) {
+            return NTFS_ERR_CORRUPT;
+        }
+
+        const uint8_t *src_u16 = (sub_len > 0) ? (pbuf + sub_off) : (pbuf + prt_off);
+        size_t src_chars       = (sub_len > 0) ? (sub_len / 2u) : (prt_len / 2u);
+
+        char utf8_tmp[4096];
+        size_t utf8_len = 0;
+        ntfs_err_t err = ntfs_utf16le_to_utf8(src_u16, src_chars,
+                                              utf8_tmp, sizeof(utf8_tmp), &utf8_len);
+        if (err != NTFS_OK) {
+            return err;
+        }
+        translate_win_to_posix(utf8_tmp, utf8_len, false,
+                               out->target_utf8, sizeof(out->target_utf8),
+                               &out->target_len);
+        return NTFS_OK;
+    }
+
+    case NTFS_REPARSE_TAG_LX_SYMLINK: {
+        if (data_len < 4u) {
+            return NTFS_ERR_CORRUPT;
+        }
+        uint32_t ver = ntfs_le32(payload + 0x00);
+        if (ver != 2u) {
+            return NTFS_ERR_CORRUPT;
+        }
+        size_t tlen = (size_t)data_len - 4u;
+        size_t copy = tlen < sizeof(out->target_utf8) - 1u
+                          ? tlen
+                          : sizeof(out->target_utf8) - 1u;
+        if (copy > 0) {
+            memcpy(out->target_utf8, payload + 4u, copy);
+        }
+        out->target_utf8[copy] = '\0';
+        out->target_len        = copy;
+        return NTFS_OK;
+    }
+
+    case NTFS_REPARSE_TAG_AF_UNIX:
+    case NTFS_REPARSE_TAG_LX_FIFO:
+    case NTFS_REPARSE_TAG_LX_CHR:
+    case NTFS_REPARSE_TAG_LX_BLK:
+        return NTFS_OK;
+
+    case NTFS_REPARSE_TAG_WOF: {
+        if (data_len < 16u) {
+            return NTFS_ERR_CORRUPT;
+        }
+        return NTFS_OK;
+    }
+
+    default:
+        /* Cloud placeholder tags (0x9000*01A), dedup, AppExecLink, 3rd-party GUID tags */
+        return NTFS_OK;
+    }
+}
+
+/* ==========================================================================
+ * Reparse Point Builders
+ * ========================================================================== */
+
+ntfs_err_t ntfs_reparse_build_lx_symlink(const char *target_utf8, size_t target_len,
+                                         uint8_t *out_buf, size_t cap, size_t *out_len) {
+    if (!target_utf8 || target_len == 0 || target_len > NTFS_REPARSE_MAX_LEN - 12u) {
+        return NTFS_ERR_INVAL;
+    }
+    size_t total = 12u + target_len;
+    if (out_len) {
+        *out_len = total;
+    }
+    if (!out_buf) {
+        return NTFS_OK;
+    }
+    if (cap < total) {
+        return NTFS_ERR_RANGE;
+    }
+
+    ntfs_put_le32(out_buf + 0x00, NTFS_REPARSE_TAG_LX_SYMLINK);
+    ntfs_put_le16(out_buf + 0x04, (uint16_t)(4u + target_len));
+    ntfs_put_le16(out_buf + 0x06, 0u);
+    ntfs_put_le32(out_buf + 0x08, 2u); /* WSL symlink version 2 */
+    memcpy(out_buf + 0x0C, target_utf8, target_len);
+    return NTFS_OK;
+}
+
+ntfs_err_t ntfs_reparse_build_win_symlink(const char *target_utf8, size_t target_len,
+                                          bool is_relative,
+                                          uint8_t *out_buf, size_t cap, size_t *out_len) {
+    if (!target_utf8 || target_len == 0 || target_len > 4095u) {
+        return NTFS_ERR_INVAL;
+    }
+
+    /* Convert '/' -> '\' for print_name */
+    char prt_utf8[4096];
+    for (size_t i = 0; i < target_len; ++i) {
+        prt_utf8[i] = (target_utf8[i] == '/') ? '\\' : target_utf8[i];
+    }
+    prt_utf8[target_len] = '\0';
+
+    /* Build substitute_name (prepend \??\ for absolute paths if not already present) */
+    char sub_utf8[4104];
+    size_t sub_utf8_len = 0;
+    if (!is_relative && !(target_len >= 4u && memcmp(prt_utf8, "\\??\\", 4u) == 0)) {
+        memcpy(sub_utf8, "\\??\\", 4u);
+        size_t skip = (prt_utf8[0] == '\\') ? 1u : 0u;
+        memcpy(sub_utf8 + 4u, prt_utf8 + skip, target_len - skip);
+        sub_utf8_len = 4u + (target_len - skip);
+    } else {
+        memcpy(sub_utf8, prt_utf8, target_len);
+        sub_utf8_len = target_len;
+    }
+
+    uint8_t sub_u16[8208];
+    uint8_t prt_u16[8192];
+    size_t  sub_chars = 0;
+    size_t  prt_chars = 0;
+
+    ntfs_err_t err = ntfs_utf8_to_utf16le(sub_utf8, sub_utf8_len,
+                                          sub_u16, sizeof(sub_u16) / 2u, &sub_chars);
+    if (err != NTFS_OK) {
+        return err;
+    }
+    err = ntfs_utf8_to_utf16le(prt_utf8, target_len,
+                               prt_u16, sizeof(prt_u16) / 2u, &prt_chars);
+    if (err != NTFS_OK) {
+        return err;
+    }
+
+    size_t sub_bytes = sub_chars * 2u;
+    size_t prt_bytes = prt_chars * 2u;
+    size_t data_len  = 12u + sub_bytes + prt_bytes;
+    size_t total     = 8u + data_len;
+    if (total > NTFS_REPARSE_MAX_LEN) {
+        return NTFS_ERR_NAMETOOLONG;
+    }
+
+    if (out_len) {
+        *out_len = total;
+    }
+    if (!out_buf) {
+        return NTFS_OK;
+    }
+    if (cap < total) {
+        return NTFS_ERR_RANGE;
+    }
+
+    ntfs_put_le32(out_buf + 0x00, NTFS_REPARSE_TAG_SYMLINK);
+    ntfs_put_le16(out_buf + 0x04, (uint16_t)data_len);
+    ntfs_put_le16(out_buf + 0x06, 0u);
+    ntfs_put_le16(out_buf + 0x08, 0u);                     /* sub_off */
+    ntfs_put_le16(out_buf + 0x0A, (uint16_t)sub_bytes);    /* sub_len */
+    ntfs_put_le16(out_buf + 0x0C, (uint16_t)sub_bytes);    /* prt_off */
+    ntfs_put_le16(out_buf + 0x0E, (uint16_t)prt_bytes);    /* prt_len */
+    ntfs_put_le32(out_buf + 0x10, is_relative ? NTFS_SYMLINK_FLAG_RELATIVE : 0u);
+    memcpy(out_buf + 0x14, sub_u16, sub_bytes);
+    memcpy(out_buf + 0x14 + sub_bytes, prt_u16, prt_bytes);
+    return NTFS_OK;
+}
+
+ntfs_err_t ntfs_reparse_build_lx_special(uint32_t tag, uint8_t *out_buf, size_t cap,
+                                         size_t *out_len) {
+    if (tag != NTFS_REPARSE_TAG_AF_UNIX &&
+        tag != NTFS_REPARSE_TAG_LX_FIFO &&
+        tag != NTFS_REPARSE_TAG_LX_CHR &&
+        tag != NTFS_REPARSE_TAG_LX_BLK) {
+        return NTFS_ERR_INVAL;
+    }
+    if (out_len) {
+        *out_len = 8u;
+    }
+    if (!out_buf) {
+        return NTFS_OK;
+    }
+    if (cap < 8u) {
+        return NTFS_ERR_RANGE;
+    }
+
+    ntfs_put_le32(out_buf + 0x00, tag);
+    ntfs_put_le16(out_buf + 0x04, 0u);
+    ntfs_put_le16(out_buf + 0x06, 0u);
+    return NTFS_OK;
+}
+
+/* ==========================================================================
+ * MFT Record Reparse Point Read / Set / Delete + $Extend\$Reparse Sync
+ * ========================================================================== */
+
+ntfs_err_t ntfs_reparse_read(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                             ntfs_reparse_info_t *out) {
+    if (!vol || !out) {
+        return NTFS_ERR_INVAL;
+    }
+
+    ntfs_attr_handle_t rp;
+    ntfs_err_t err = ntfs_attr_open(vol, mft_no, NTFS_AT_REPARSE_POINT, NULL, 0, &rp);
+    if (err != NTFS_OK) {
+        return err;
+    }
+
+    size_t rp_len = (size_t)rp.data_size;
+    if (rp_len < 8u || rp_len > NTFS_REPARSE_MAX_LEN) {
+        ntfs_attr_close(&rp);
+        return NTFS_ERR_CORRUPT;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(rp_len);
+    if (!buf) {
+        ntfs_attr_close(&rp);
+        return NTFS_ERR_NOMEM;
+    }
+
+    size_t nread = 0;
+    err = ntfs_attr_pread(&rp, buf, rp_len, 0, &nread);
+    ntfs_attr_close(&rp);
+    if (err != NTFS_OK) {
+        free(buf);
+        return err;
+    }
+
+    err = ntfs_reparse_parse(buf, nread, out);
+    free(buf);
+    return err;
+}
+
+/* Helper to update FILE_ATTRIBUTE_REPARSE_POINT in $STANDARD_INFORMATION and all $FILE_NAMEs */
+static void update_frs_reparse_flags(ntfs_volume_t *vol, uint8_t *frs, size_t frs_size,
+                                     ntfs_mft_ref_t file_ref, bool set_flag,
+                                     uint32_t reparse_tag) {
+    /* Update $STANDARD_INFORMATION */
+    ntfs_attr_hdr_t ah;
+    size_t aoff = 0;
+    if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_STANDARD_INFORMATION, NULL, 0,
+                           &ah, &aoff) == NTFS_OK && ah.non_resident == 0u) {
+        size_t voff = aoff + ah.value_offset;
+        if (ntfs_range_ok(voff, ah.value_length, frs_size)) {
+            ntfs_std_info_t si;
+            if (ntfs_std_info_parse(frs + voff, ah.value_length, &si) == NTFS_OK) {
+                if (set_flag) {
+                    si.file_attributes |= NTFS_FA_REPARSE_POINT;
+                } else {
+                    si.file_attributes &= ~(uint32_t)NTFS_FA_REPARSE_POINT;
+                }
+                size_t out_len = 0;
+                (void)ntfs_std_info_serialize(&si, frs + voff, ah.value_length, &out_len);
+            }
+        }
+    }
+
+    /* Update all $FILE_NAME attributes in FRS and mirror into parent $I30 */
+    ntfs_attr_iter_t it;
+    if (ntfs_attr_iter_init(frs, frs_size, &it) == NTFS_OK) {
+        while (ntfs_attr_iter_next(&it, &ah, &aoff) == NTFS_OK) {
+            if (ah.type != NTFS_AT_FILE_NAME || ah.non_resident != 0u) {
+                continue;
+            }
+            size_t voff = aoff + ah.value_offset;
+            if (!ntfs_range_ok(voff, ah.value_length, frs_size)) {
+                continue;
+            }
+            ntfs_file_name_t fn;
+            if (ntfs_file_name_parse(frs + voff, ah.value_length, &fn) != NTFS_OK) {
+                continue;
+            }
+            if (set_flag) {
+                fn.file_attributes  |= NTFS_FA_REPARSE_POINT;
+                fn.ea_or_reparse_tag = reparse_tag;
+            } else {
+                fn.file_attributes  &= ~(uint32_t)NTFS_FA_REPARSE_POINT;
+                fn.ea_or_reparse_tag = 0u;
+            }
+            size_t out_len = 0;
+            (void)ntfs_file_name_serialize(&fn, frs + voff, ah.value_length, &out_len);
+
+            ntfs_mft_no_t parent_no = NTFS_MFT_NO(fn.parent_dir);
+            if (parent_no != NTFS_MFT_NO(file_ref)) {
+                (void)ntfs_dir_update_fn(vol, parent_no, file_ref, &fn);
+            }
+        }
+    }
+}
+
+ntfs_err_t ntfs_reparse_set(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
+                            const uint8_t *raw, size_t raw_len) {
+    if (!vol || !raw) {
+        return NTFS_ERR_INVAL;
+    }
+    if (vol->opts.read_only) {
+        return NTFS_ERR_ROFS;
+    }
+
+    ntfs_reparse_info_t info;
+    ntfs_err_t err = ntfs_reparse_parse(raw, raw_len, &info);
+    if (err != NTFS_OK) {
+        return err;
+    }
+
+    /* Check if an old reparse tag exists */
+    uint32_t old_tag = 0;
+    ntfs_reparse_info_t old_info;
+    if (ntfs_reparse_read(vol, mft_no, &old_info) == NTFS_OK) {
+        old_tag = old_info.tag;
+    }
+
+    size_t frs_size = vol->boot.mft_record_size;
+    uint8_t *frs = (uint8_t *)malloc(frs_size);
+    if (!frs) {
+        return NTFS_ERR_NOMEM;
+    }
+
+    err = ntfs_mft_read_record(vol, mft_no, frs);
+    if (err != NTFS_OK) {
+        free(frs);
+        return err;
+    }
+
+    ntfs_mft_hdr_t mhdr;
+    err = ntfs_mft_parse_hdr(frs, frs_size, &mhdr);
+    if (err != NTFS_OK) {
+        free(frs);
+        return err;
+    }
+    ntfs_mft_ref_t file_ref = NTFS_MAKE_MFT_REF(mft_no, mhdr.sequence_number);
+
+    /* Remove existing $REPARSE_POINT if present */
+    ntfs_attr_hdr_t ah;
+    size_t aoff = 0;
+    if (ntfs_frs_find_attr(frs, frs_size, NTFS_AT_REPARSE_POINT, NULL, 0,
+                           &ah, &aoff) == NTFS_OK) {
+        if (ah.non_resident != 0u) {
+            ntfs_attr_handle_t old_nr;
+            if (ntfs_attr_open(vol, mft_no, NTFS_AT_REPARSE_POINT, NULL, 0, &old_nr) == NTFS_OK) {
+                if (vol->alloc) {
+                    (void)ntfs_free_clusters(vol->alloc, &old_nr.runlist);
+                }
+                ntfs_attr_close(&old_nr);
+            }
+        }
+        (void)ntfs_frs_delete_attr_at(frs, frs_size, aoff);
+    }
+
+    /* Insert new $REPARSE_POINT */
+    err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_REPARSE_POINT,
+                                        NULL, 0, 0u, raw, raw_len);
+    if (err == NTFS_ERR_NOSPC) {
+        err = ntfs_mft_spill_to_extension(vol, mft_no, frs);
+        if (err == NTFS_OK) {
+            err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_REPARSE_POINT,
+                                                NULL, 0, 0u, raw, raw_len);
+        }
+        if (err == NTFS_ERR_NOSPC) {
+            /* Insert empty resident $REPARSE_POINT and promote via ntfs_attr_pwrite */
+            err = ntfs_frs_insert_resident_attr(frs, frs_size, NTFS_AT_REPARSE_POINT,
+                                                NULL, 0, 0u, NULL, 0u);
+            if (err == NTFS_OK) {
+                update_frs_reparse_flags(vol, frs, frs_size, file_ref, true, info.tag);
+                err = ntfs_mft_write_record(vol, mft_no, frs);
+            }
+            if (err == NTFS_OK) {
+                ntfs_attr_handle_t rph;
+                err = ntfs_attr_open(vol, mft_no, NTFS_AT_REPARSE_POINT, NULL, 0, &rph);
+                if (err == NTFS_OK) {
+                    size_t nw = 0;
+                    err = ntfs_attr_pwrite(&rph, raw, raw_len, 0, &nw);
+                    ntfs_attr_close(&rph);
+                }
+            }
+            free(frs);
+            if (err == NTFS_OK) {
+                if (old_tag != 0u && old_tag != info.tag) {
+                    (void)ntfs_extend_reparse_delete(vol, old_tag, file_ref);
+                }
+                (void)ntfs_extend_reparse_insert(vol, info.tag, file_ref);
+            }
+            return err;
+        }
+    }
+
+    if (err != NTFS_OK) {
+        free(frs);
+        return err;
+    }
+
+    update_frs_reparse_flags(vol, frs, frs_size, file_ref, true, info.tag);
+    err = ntfs_mft_write_record(vol, mft_no, frs);
+    free(frs);
+    if (err != NTFS_OK) {
+        return err;
+    }
+
+    if (old_tag != 0u && old_tag != info.tag) {
+        (void)ntfs_extend_reparse_delete(vol, old_tag, file_ref);
+    }
+    (void)ntfs_extend_reparse_insert(vol, info.tag, file_ref);
+    return NTFS_OK;
+}
+
+ntfs_err_t ntfs_reparse_delete(ntfs_volume_t *vol, ntfs_mft_no_t mft_no) {
+    if (!vol) {
+        return NTFS_ERR_INVAL;
+    }
+    if (vol->opts.read_only) {
+        return NTFS_ERR_ROFS;
+    }
+
+    uint32_t old_tag = 0;
+    ntfs_reparse_info_t old_info;
+    if (ntfs_reparse_read(vol, mft_no, &old_info) == NTFS_OK) {
+        old_tag = old_info.tag;
+    }
+
+    size_t frs_size = vol->boot.mft_record_size;
+    uint8_t *frs = (uint8_t *)malloc(frs_size);
+    if (!frs) {
+        return NTFS_ERR_NOMEM;
+    }
+
+    ntfs_err_t err = ntfs_mft_read_record(vol, mft_no, frs);
+    if (err != NTFS_OK) {
+        free(frs);
+        return err;
+    }
+
+    ntfs_mft_hdr_t mhdr;
+    err = ntfs_mft_parse_hdr(frs, frs_size, &mhdr);
+    if (err != NTFS_OK) {
+        free(frs);
+        return err;
+    }
+    ntfs_mft_ref_t file_ref = NTFS_MAKE_MFT_REF(mft_no, mhdr.sequence_number);
+
+    ntfs_attr_hdr_t ah;
+    size_t aoff = 0;
+    err = ntfs_frs_find_attr(frs, frs_size, NTFS_AT_REPARSE_POINT, NULL, 0, &ah, &aoff);
+    if (err != NTFS_OK) {
+        free(frs);
+        return err;
+    }
+
+    if (ah.non_resident != 0u) {
+        ntfs_attr_handle_t old_nr;
+        if (ntfs_attr_open(vol, mft_no, NTFS_AT_REPARSE_POINT, NULL, 0, &old_nr) == NTFS_OK) {
+            if (vol->alloc) {
+                (void)ntfs_free_clusters(vol->alloc, &old_nr.runlist);
+            }
+            ntfs_attr_close(&old_nr);
+        }
+    }
+
+    err = ntfs_frs_delete_attr_at(frs, frs_size, aoff);
+    if (err != NTFS_OK) {
+        free(frs);
+        return err;
+    }
+
+    update_frs_reparse_flags(vol, frs, frs_size, file_ref, false, 0u);
+    err = ntfs_mft_write_record(vol, mft_no, frs);
+    free(frs);
+    if (err != NTFS_OK) {
+        return err;
+    }
+
+    if (old_tag != 0u) {
+        (void)ntfs_extend_reparse_delete(vol, old_tag, file_ref);
+    }
+    return NTFS_OK;
+}

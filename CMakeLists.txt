@@ -20,10 +20,12 @@ endif()
 option(NTFS_ENABLE_ASAN     "Enable AddressSanitizer" OFF)
 option(NTFS_ENABLE_UBSAN    "Enable UndefinedBehaviorSanitizer" OFF)
 option(NTFS_ENABLE_ANALYZER "Enable GCC -fanalyzer static analysis" OFF)
-option(NTFS_BUILD_FUSE      "Build ntfs-fuse FUSE3 driver" ON)
-option(NTFS_BUILD_CHKDSK    "Build ntfs-chkdsk repair utility" ON)
-option(NTFS_BUILD_TESTS     "Build unit and integration tests" ON)
+option(NTFS_BUILD_FUSE         "Build ntfs-fuse FUSE3 driver" ON)
+option(NTFS_BUILD_CHKDSK       "Build ntfs-chkdsk repair utility" ON)
+option(NTFS_BUILD_TESTS        "Build unit and integration tests" ON)
+option(NTFS_INSTALL_MOUNT_NTFS "Install mount.ntfs symlink" OFF)
 
+include(GNUInstallDirs)
 find_package(Threads REQUIRED)
 
 # Shared strict warning & hardening interface
@@ -160,4 +162,36 @@ if(NTFS_BUILD_TESTS)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
         add_subdirectory(tests)
     endif()
+endif()
+
+# ==============================================================================
+# Installation Rules (Linux /etc/fstab mount.ntfs-fuse & fsck.ntfs helpers)
+# ==============================================================================
+if(NTFS_BUILD_FUSE)
+    install(TARGETS ntfs-fuse
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+    install(CODE "
+        set(_sbindir \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SBINDIR}\")
+        file(MAKE_DIRECTORY \"\${_sbindir}\")
+        file(CREATE_LINK \"../${CMAKE_INSTALL_BINDIR}/ntfs-fuse\" \"\${_sbindir}/mount.ntfs-fuse\" SYMBOLIC)
+    ")
+    if(NTFS_INSTALL_MOUNT_NTFS)
+        install(CODE "
+            set(_sbindir \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SBINDIR}\")
+            file(MAKE_DIRECTORY \"\${_sbindir}\")
+            file(CREATE_LINK \"../${CMAKE_INSTALL_BINDIR}/ntfs-fuse\" \"\${_sbindir}/mount.ntfs\" SYMBOLIC)
+        ")
+    endif()
+endif()
+
+if(NTFS_BUILD_CHKDSK)
+    install(TARGETS ntfs-chkdsk
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+    install(CODE "
+        set(_sbindir \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SBINDIR}\")
+        file(MAKE_DIRECTORY \"\${_sbindir}\")
+        file(CREATE_LINK \"../${CMAKE_INSTALL_BINDIR}/ntfs-chkdsk\" \"\${_sbindir}/fsck.ntfs\" SYMBOLIC)
+    ")
 endif()

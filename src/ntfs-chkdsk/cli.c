@@ -62,6 +62,8 @@ void chkdsk_print_usage(void) {
         "  ntfs-chkdsk --undo <undo-log> <device-or-image>\n\n"
         "Repair & Verification Options (Windows /SWITCH and Linux equivalents):\n"
         "  /F, -f, --fix                  Fix errors on the disk (default is read-only dry-run)\n"
+        "  -a, -p, -y                     fsck(8) compatibility: automatically fix errors (same as /F)\n"
+        "  -T, -C [fd]                    fsck(8) compatibility: title/progress flags (accepted)\n"
         "  /R, -r, --recover              Locate bad sectors & recover readable info (implies /F unless /scan)\n"
         "  /X, -x, --force-dismount       Force volume dismount before checking (implies /F)\n"
         "  /V, -v, --verbose              Display detailed cleanup and diagnostic messages\n"
@@ -295,9 +297,27 @@ int chkdsk_parse_cli(int argc, char *argv[], chkdsk_opts_t *opts) {
                     opts->show_help = true;
                     return CHKDSK_EXIT_SUCCESS;
                 case 'f':
+                case 'a':
+                case 'p':
+                case 'y':
                     opts->fix = true;
                     opts->explicit_fix = true;
                     break;
+                case 'T':
+                    /* fsck(8) compatibility: suppress title/banner */
+                    break;
+                case 'C': {
+                    /* fsck(8) compatibility: optional progress fd (-C, -C <fd>, -C<fd>) */
+                    uint64_t fd_val = 0;
+                    if (arg[j + 1] != '\0') {
+                        if (parse_u64_strict(arg + j + 1, &fd_val)) {
+                            j = strlen(arg) - 1u;
+                        }
+                    } else if (i + 1 < argc && parse_u64_strict(argv[i + 1], &fd_val)) {
+                        i++;
+                    }
+                    break;
+                }
                 case 'r':
                     opts->recover = true;
                     break;

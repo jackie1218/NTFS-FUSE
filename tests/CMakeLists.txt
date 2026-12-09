@@ -143,6 +143,14 @@ if(TARGET ntfs-fuse AND TARGET ntfs-chkdsk)
     )
     set_tests_properties(fuse.dataloss PROPERTIES LABELS "fuse;dataloss")
 
+    add_test(NAME fuse.fstab
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/fuse/test_fuse_fstab.sh
+                $<TARGET_FILE:ntfs-fuse>
+                $<TARGET_FILE:ntfs-chkdsk>
+                $<TARGET_FILE:ntfs_corrupt>
+    )
+    set_tests_properties(fuse.fstab PROPERTIES LABELS "fuse;fstab")
+
     add_test(NAME interop.ntfs3g
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/interop/test_interop.sh
                 $<TARGET_FILE:ntfs-fuse>

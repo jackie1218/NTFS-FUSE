@@ -55,6 +55,17 @@ cmake --build /tmp/ntfs-fuse2-release -j
 
 CMake presets (`cmake --preset debug` / `cmake --preset release`) are also provided in [`CMakePresets.json`](CMakePresets.json).
 
+### Installing (`mount.ntfs-fuse` & `fsck.ntfs` helpers)
+```bash
+sudo cmake --install /tmp/ntfs-fuse2-release --prefix /usr
+```
+This installs:
+- `/usr/bin/ntfs-fuse` and `/usr/bin/ntfs-chkdsk`
+- `/usr/sbin/mount.ntfs-fuse -> ../bin/ntfs-fuse` (enables `ntfs-fuse` in `/etc/fstab` and `mount -t ntfs-fuse`)
+- `/usr/sbin/fsck.ntfs -> ../bin/ntfs-chkdsk` (enables `/etc/fstab` pass-column checking via `fsck`)
+
+Pass `-DNTFS_INSTALL_MOUNT_NTFS=ON` at configure time to also install `/usr/sbin/mount.ntfs -> ../bin/ntfs-fuse`.
+
 ---
 
 ## Usage
@@ -79,8 +90,27 @@ fusermount3 -u <mountpoint>
 | `streams` | `xattr` | `xattr` (`user.ntfs.stream.*`), `windows`, `none` |
 | `permissions` | `default` | `permissions` (shorthand for `wsl`), `permissions=default\|wsl\|acl` (`default`: `uid`/`gid`/`fmask`/`dmask`; `wsl`: `$LX*` EAs; `acl`: `$Secure` DACL) |
 | `force_exec` | `on` | `on` (default: always enforces `+x` / `0111` on regular files & directories across all permission modes so Linux/WINE executables can launch), `off` / `noforce_exec` |
-| `writeback` / `splice` | `on` / `on` | Toggle FUSE3 writeback cache and zero-copy splice |
+| `umask` / `fmask` / `dmask` | `0022` | Octal permission masks (`umask` sets both `fmask` and `dmask`) |
+| `mft_zone` | `1` | `1` (12.5%), `2` (25%), `3` (37.5%), `4` (50%) |
+| `writeback` / `splice` | `on` / `on` | Toggle FUSE3 writeback cache and zero-copy splice (`sync` disables writeback) |
 | `max_write` | `1048576` | Max FUSE write payload size (bytes) |
+
+### `/etc/fstab` Integration
+
+`ntfs-fuse` supports standard Linux `mount(8)` / `/etc/fstab` flags (`-n`, `-v`, `defaults`, `auto`/`noauto`, `nofail`, `user`/`users`, `_netdev`, `umask=`, `x-systemd.*`, `x-gvfs-*`, `UUID=`/`LABEL=`/`PARTUUID=`/`PARTLABEL=`), automatically daemonizes unless `-f` is passed, and automatically enables `allow_other` on root-run `mount.ntfs-fuse` mounts (disable with `noallow_other`).
+
+**1. Using `mount.ntfs-fuse` (`ntfs-fuse` filesystem type) with boot-time `fsck.ntfs` check (pass column `2`):**
+```fstab
+UUID=01D9A1B2C3D4E5F6  /mnt/windows  ntfs-fuse  defaults,nofail,x-systemd.automount,uid=1000,gid=1000,umask=0022,permissions=wsl,8dot3=off,case_sensitive=windows,force_exec=on  0  2
+```
+
+**2. Using `mount.fuse3` (`fuse.ntfs-fuse` filesystem type):**
+```fstab
+UUID=01D9A1B2C3D4E5F6  /mnt/windows  fuse.ntfs-fuse  defaults,nofail,uid=1000,gid=1000,umask=0022,permissions=wsl,force_exec=on,allow_other  0  0
+```
+
+**3. Boot-time `fsck.ntfs` (column 6 pass field):**
+With `/usr/sbin/fsck.ntfs -> ../bin/ntfs-chkdsk` installed, setting the 6th `/etc/fstab` column to `2` lets `fsck(8)` / `systemd-fsck` invoke `ntfs-chkdsk` with standard Linux `fsck` flags (`-a`, `-p`, `-y`, `-n`, `-T`, `-C`).
 
 ### `ntfs-chkdsk` (NTFS Verification & Repair)
 ```bash

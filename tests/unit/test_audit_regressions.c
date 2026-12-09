@@ -244,11 +244,123 @@ static void test_reg_dirty_ro_reject(void) {
     test_img_destroy(&img);
 }
 
+/* ==========================================================================
+ * 6. force_exec Always-+x Enforcement Across Permission Modes (#254-#257)
+ * ========================================================================== */
+static void test_reg_force_exec_permissions(void) {
+    test_img_t img;
+    TEST_REQUIRE_OK(test_img_create(NULL, 16, 4096, 512, "EXEC_T", &img));
+
+    /* A. Default mode (force_exec=true) even with fmask=0133 and READONLY */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        TEST_CHECK(opts.force_exec);
+        opts.permissions = NTFS_PERM_DEFAULT;
+        opts.fmask = 0133;
+
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+
+        ntfs_mft_no_t fno = 0, dno = 0;
+        ntfs_stat_t st;
+        TEST_REQUIRE_OK(ntfs_op_create(vol, NTFS_MFT_ROOT, "app.exe", 0644, &fno, &st));
+        TEST_CHECK_EQ_U64(st.mode & 0111u, 0111u);
+
+        /* Mark READONLY via DOS attrs -> +x must still be enforced */
+        ntfs_setattr_req_t sr;
+        memset(&sr, 0, sizeof(sr));
+        sr.mask = NTFS_SETATTR_DOS_ATTRS;
+        sr.dos_attrs = NTFS_FA_READONLY;
+        TEST_CHECK_OK(ntfs_op_setattr(vol, fno, &sr, &st));
+        TEST_CHECK_EQ_U64(st.mode & 0111u, 0111u);
+
+        TEST_REQUIRE_OK(ntfs_op_mkdir(vol, NTFS_MFT_ROOT, "bindir", 0755, &dno, &st));
+        TEST_CHECK_EQ_U64(st.mode & 0111u, 0111u);
+
+        TEST_CHECK_OK(ntfs_volume_close(vol));
+    }
+
+    /* B. WSL mode with force_exec=true: chmod 0644 keeps +x; FIFO does not get +x */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.permissions = NTFS_PERM_WSL;
+        opts.force_exec = true;
+
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+
+        ntfs_mft_no_t fno = 0, fifo_no = 0;
+        ntfs_stat_t st;
+        TEST_REQUIRE_OK(ntfs_op_create(vol, NTFS_MFT_ROOT, "script.sh", 0644, &fno, &st));
+        TEST_CHECK_EQ_U64(st.mode & 0111u, 0111u);
+
+        ntfs_setattr_req_t sr;
+        memset(&sr, 0, sizeof(sr));
+        sr.mask = NTFS_SETATTR_MODE;
+        sr.mode = S_IFREG | 0644;
+        TEST_CHECK_OK(ntfs_op_setattr(vol, fno, &sr, &st));
+        TEST_CHECK_EQ_U64(st.mode & 0111u, 0111u);
+
+        /* Non-regular/non-dir (FIFO) must NOT have +x forced */
+        TEST_REQUIRE_OK(ntfs_op_mknod(vol, NTFS_MFT_ROOT, "pipe.fifo", S_IFIFO | 0644, 0, &fifo_no, &st));
+        TEST_CHECK_EQ_U64(st.mode & 0111u, 0u);
+
+        TEST_CHECK_OK(ntfs_volume_close(vol));
+    }
+
+    /* C. ACL mode with force_exec=true: +x always set on files & dirs */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.permissions = NTFS_PERM_ACL;
+        opts.force_exec = true;
+
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+
+        ntfs_mft_no_t fno = 0;
+        ntfs_stat_t st;
+        TEST_REQUIRE_OK(ntfs_op_lookup(vol, NTFS_MFT_ROOT, "app.exe", &fno, &st));
+        TEST_CHECK_EQ_U64(st.mode & 0111u, 0111u);
+
+        TEST_CHECK_OK(ntfs_volume_close(vol));
+    }
+
+    /* D. WSL mode with force_exec=false: chmod 0644 drops execute bits cleanly */
+    {
+        ntfs_mount_opts_t opts;
+        ntfs_mount_opts_default(&opts);
+        opts.permissions = NTFS_PERM_WSL;
+        opts.force_exec = false;
+
+        ntfs_volume_t *vol = NULL;
+        TEST_REQUIRE_OK(ntfs_volume_open(img.path, &opts, &vol));
+
+        ntfs_mft_no_t fno = 0;
+        ntfs_stat_t st;
+        TEST_REQUIRE_OK(ntfs_op_lookup(vol, NTFS_MFT_ROOT, "script.sh", &fno, &st));
+
+        ntfs_setattr_req_t sr;
+        memset(&sr, 0, sizeof(sr));
+        sr.mask = NTFS_SETATTR_MODE;
+        sr.mode = S_IFREG | 0644;
+        TEST_CHECK_OK(ntfs_op_setattr(vol, fno, &sr, &st));
+        TEST_CHECK_EQ_U64(st.mode & 0777u, 0644u);
+
+        TEST_CHECK_OK(ntfs_volume_close(vol));
+    }
+
+    test_img_destroy(&img);
+}
+
 int main(void) {
     RUN_TEST(test_reg_timestamp_and_attr_overflow);
     RUN_TEST(test_reg_mft_usn_increments);
     RUN_TEST(test_reg_i30_demote_and_regrow);
     RUN_TEST(test_reg_rename_and_fallocate);
     RUN_TEST(test_reg_dirty_ro_reject);
+    RUN_TEST(test_reg_force_exec_permissions);
     TEST_SUMMARY("test_audit_regressions");
 }

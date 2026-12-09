@@ -237,7 +237,9 @@ static ntfs_err_t op_getattr_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
     }
 
     mode_t ftype = is_dir ? S_IFDIR : S_IFREG;
-    mode_t perms = is_dir ? (0777u & ~vol->opts.dmask) : (0666u & ~vol->opts.fmask);
+    mode_t perms = is_dir
+        ? (0777u & ~vol->opts.dmask)
+        : ((vol->opts.force_exec ? 0777u : 0666u) & ~vol->opts.fmask);
     if ((si.file_attributes & NTFS_FA_READONLY) != 0) {
         perms &= ~(mode_t)0222u;
     }
@@ -291,6 +293,10 @@ static ntfs_err_t op_getattr_unlocked(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
                 out_st->rdev = (dev_t)wsl.rdev;
             }
         }
+    }
+
+    if (vol->opts.force_exec && (ftype == S_IFREG || ftype == S_IFDIR)) {
+        perms |= 0111u;
     }
 
     out_st->mode = ftype | perms;
@@ -460,6 +466,13 @@ ntfs_err_t ntfs_op_setattr(ntfs_volume_t *vol, ntfs_mft_no_t mft_no,
         if ((req->mask & NTFS_SETATTR_MODE) != 0) {
             wsl.has_mode = true;
             wsl.mode     = req->mode;
+            if (vol->opts.force_exec) {
+                ntfs_stat_t cur_st;
+                if (op_getattr_unlocked(vol, mft_no, &cur_st) == NTFS_OK &&
+                    (S_ISREG(cur_st.mode) || S_ISDIR(cur_st.mode))) {
+                    wsl.mode |= 0111u;
+                }
+            }
         }
         err = ntfs_wsl_meta_write(vol, mft_no, &wsl);
         if (err != NTFS_OK) {
@@ -746,6 +759,9 @@ static ntfs_err_t create_common(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
             wsl.gid      = vol->opts.gid;
             wsl.has_mode = true;
             wsl.mode     = mode;
+            if (vol->opts.force_exec && (S_ISREG(mode) || S_ISDIR(mode))) {
+                wsl.mode |= 0111u;
+            }
         }
         if (S_ISCHR(mode) || S_ISBLK(mode)) {
             wsl.has_dev = true;

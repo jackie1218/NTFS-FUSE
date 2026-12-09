@@ -27,6 +27,10 @@ enum {
     OPT_KEY_WINDOWS_NAMES,
     OPT_KEY_POSIX_NAMES,
     OPT_KEY_PERMISSIONS,
+    OPT_KEY_PERMISSIONS_BARE,
+    OPT_KEY_FORCE_EXEC,
+    OPT_KEY_FORCE_EXEC_ON,
+    OPT_KEY_FORCE_EXEC_OFF,
     OPT_KEY_UID,
     OPT_KEY_GID,
     OPT_KEY_FMASK,
@@ -271,6 +275,26 @@ static int ntfs_fuse_opt_proc(void *data, const char *arg, int key,
         return 0;
     }
 
+    case OPT_KEY_PERMISSIONS_BARE:
+        opts->ntfs.permissions = NTFS_PERM_WSL;
+        return 0;
+
+    case OPT_KEY_FORCE_EXEC: {
+        const char *val = opt_value_after_eq(arg);
+        if (val == NULL || !parse_on_off(val, &opts->ntfs.force_exec)) {
+            goto bad_opt;
+        }
+        return 0;
+    }
+
+    case OPT_KEY_FORCE_EXEC_ON:
+        opts->ntfs.force_exec = true;
+        return 0;
+
+    case OPT_KEY_FORCE_EXEC_OFF:
+        opts->ntfs.force_exec = false;
+        return 0;
+
     case OPT_KEY_UID: {
         const char *val = opt_value_after_eq(arg);
         uint32_t v = 0;
@@ -392,6 +416,10 @@ static const struct fuse_opt g_ntfs_fuse_opt_spec[] = {
     FUSE_OPT_KEY("posix_names",       OPT_KEY_POSIX_NAMES),
     FUSE_OPT_KEY("nowindows_names",   OPT_KEY_POSIX_NAMES),
     FUSE_OPT_KEY("permissions=",      OPT_KEY_PERMISSIONS),
+    FUSE_OPT_KEY("permissions",       OPT_KEY_PERMISSIONS_BARE),
+    FUSE_OPT_KEY("force_exec=",       OPT_KEY_FORCE_EXEC),
+    FUSE_OPT_KEY("force_exec",        OPT_KEY_FORCE_EXEC_ON),
+    FUSE_OPT_KEY("noforce_exec",      OPT_KEY_FORCE_EXEC_OFF),
     FUSE_OPT_KEY("uid=",              OPT_KEY_UID),
     FUSE_OPT_KEY("gid=",              OPT_KEY_GID),
     FUSE_OPT_KEY("fmask=",            OPT_KEY_FMASK),
@@ -537,8 +565,10 @@ void ntfs_fuse_opts_print_help(const char *progname) {
            "    streams=xattr|windows|none Alternate Data Streams exposure (default: xattr)\n"
            "    windows_names              Enforce Win32 filename rules (default)\n"
            "    posix_names                Allow full POSIX filenames\n"
-           "    permissions=default|wsl|acl\n"
-           "                               Ownership/mode mapping (default: default)\n"
+           "    permissions[=default|wsl|acl]\n"
+           "                               Ownership/mode mapping (default: default; bare=wsl)\n"
+           "    force_exec=on|off          Always enforce +x (0111) on files/dirs for Linux/WINE\n"
+           "                               (default: on; aliases: force_exec, noforce_exec)\n"
            "    uid=N, gid=N               Default file owner/group ID\n"
            "    fmask=OCT, dmask=OCT       File/directory permission umask (octal)\n"
            "    writeback=on|off           Kernel writeback cache on RW mounts (default: on)\n"

@@ -77,7 +77,8 @@ fusermount3 -u <mountpoint>
 | `compression` | `on` | `on` / `off` (LZNT1 + WOF support) |
 | `sparse` | `on` | `on` / `off` |
 | `streams` | `xattr` | `xattr` (`user.ntfs.stream.*`), `windows`, `none` |
-| `permissions` | `default` | `default` (`uid`/`gid`/`fmask`/`dmask`), `wsl` (`$LX*` EAs), `acl` |
+| `permissions` | `default` | `permissions` (shorthand for `wsl`), `permissions=default\|wsl\|acl` (`default`: `uid`/`gid`/`fmask`/`dmask`; `wsl`: `$LX*` EAs; `acl`: `$Secure` DACL) |
+| `force_exec` | `on` | `on` (default: always enforces `+x` / `0111` on regular files & directories across all permission modes so Linux/WINE executables can launch), `off` / `noforce_exec` |
 | `writeback` / `splice` | `on` / `on` | Toggle FUSE3 writeback cache and zero-copy splice |
 | `max_write` | `1048576` | Max FUSE write payload size (bytes) |
 

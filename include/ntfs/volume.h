@@ -60,6 +60,7 @@ typedef struct ntfs_mount_opts {
     bool                   windows_names;    /* Default: true (false = posix_names) */
     bool                   compression;      /* Default: true (LZNT1 + WOF) */
     bool                   sparse;           /* Default: true */
+    bool                   force_exec;       /* Default: true (always enforce +x / 0111 on regular files & dirs) */
     bool                   allow_dirty_ro;   /* Allow RO mount even if dirty */
     bool                   skip_journal;     /* For chkdsk low-level open */
     bool                   skip_alloc;       /* For chkdsk pre-flight open */

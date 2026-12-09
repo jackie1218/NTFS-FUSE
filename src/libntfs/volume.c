@@ -33,6 +33,7 @@ void ntfs_mount_opts_default(ntfs_mount_opts_t *opts) {
     opts->case_mode          = NTFS_CASE_WINDOWS;
     opts->streams            = NTFS_STREAMS_XATTR;
     opts->permissions        = NTFS_PERM_DEFAULT;
+    opts->force_exec         = true;
     opts->mft_zone_tier      = 1u; /* 12.5% Windows default */
     opts->uid                = 0;
     opts->gid                = 0;

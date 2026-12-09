@@ -177,6 +177,48 @@ else
 fi
 unmount_clean
 
+# ----------------------------------------------------------------------------
+# 3. Always-+x (force_exec) across permissions=default, bare permissions (wsl),
+#    permissions=acl, and override force_exec=off (#254-#257)
+# ----------------------------------------------------------------------------
+mount_img "permissions=default,fmask=0133"
+printf '#!/bin/sh\necho WINE_EXEC_OK\n' > "$MNT/runme.sh"
+if [[ -x "$MNT/runme.sh" && "$("$MNT/runme.sh")" == "WINE_EXEC_OK" ]]; then
+    pass "permissions=default,fmask=0133 enforces +x and executes script"
+else
+    fail "permissions=default,fmask=0133 failed to enforce +x or execute script"
+fi
+unmount_clean
+
+mount_img "permissions"
+chmod 0644 "$MNT/runme.sh"
+chmod -x "$MNT/runme.sh"
+MODE_WSL="$(stat -c %a "$MNT/runme.sh")"
+if [[ -x "$MNT/runme.sh" && "$("$MNT/runme.sh")" == "WINE_EXEC_OK" ]]; then
+    pass "bare -o permissions (wsl) keeps +x after chmod 0644 / -x (mode=$MODE_WSL)"
+else
+    fail "bare -o permissions (wsl) lost +x after chmod -x (mode=$MODE_WSL)"
+fi
+unmount_clean
+
+mount_img "permissions=acl"
+if [[ -x "$MNT/runme.sh" && "$("$MNT/runme.sh")" == "WINE_EXEC_OK" ]]; then
+    pass "permissions=acl enforces +x and executes script"
+else
+    fail "permissions=acl failed to enforce +x or execute script"
+fi
+unmount_clean
+
+mount_img "permissions=wsl,force_exec=off"
+chmod 0644 "$MNT/runme.sh"
+MODE_OFF="$(stat -c %a "$MNT/runme.sh")"
+if [[ ! -x "$MNT/runme.sh" && "$MODE_OFF" == "644" ]]; then
+    pass "permissions=wsl,force_exec=off allows chmod 0644 to drop +x (mode=$MODE_OFF)"
+else
+    fail "permissions=wsl,force_exec=off did not drop +x (mode=$MODE_OFF)"
+fi
+unmount_clean
+
 if "$NTFS_CHKDSK" "$IMG" >/dev/null 2>&1; then
     pass "Final ntfs-chkdsk verification CLEAN (exit 0)"
 else

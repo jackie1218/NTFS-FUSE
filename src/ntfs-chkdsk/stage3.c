@@ -69,22 +69,31 @@ static void serialize_sd_hdr(const ntfs_sd_hdr_t *h, uint8_t out[20]) {
     ntfs_put_le32(out + 16, h->length);
 }
 
-/* Parse a 256 KiB $SDS page, returning invalid count and outputting valid entry count */
-static size_t parse_sds_page(const uint8_t *page, uint64_t page_base_off,
+/* Parse a $SDS chunk up to valid_len (<= 256 KiB), returning invalid count and outputting valid entry count */
+static size_t parse_sds_page(const uint8_t *page, size_t valid_len, uint64_t page_base_off,
                              sds_table_t *out_tbl, bool *out_dirty_tail,
+                             size_t *out_tail_pos, size_t *out_used_end,
                              size_t *out_valid) {
     size_t bad = 0;
     size_t valid = 0;
     size_t pos = 0;
+    size_t used_end = 0;
+    if (out_tail_pos != NULL) {
+        *out_tail_pos = valid_len;
+    }
 
-    while (pos + NTFS_SDS_HDR_SIZE <= NTFS_SDS_CHUNK_SIZE) {
+    while (pos + NTFS_SDS_HDR_SIZE <= valid_len) {
         uint32_t hash = ntfs_le32(page + pos + 0);
         uint32_t sec_id = ntfs_le32(page + pos + 4);
         uint64_t off = ntfs_le64(page + pos + 8);
         uint32_t len = ntfs_le32(page + pos + 16);
 
-        if (len == 0u && hash == 0u && sec_id == 0u && off == 0ULL) {
-            for (size_t z = pos; z < NTFS_SDS_CHUNK_SIZE; z++) {
+        /* Windows end-of-block sentinel: len == 0 && hash == 0 && sec_id == 0 */
+        if (len == 0u && hash == 0u && sec_id == 0u) {
+            if (out_tail_pos != NULL) {
+                *out_tail_pos = pos;
+            }
+            for (size_t z = pos; z < valid_len; z++) {
                 if (page[z] != 0u) {
                     *out_dirty_tail = true;
                     break;
@@ -93,9 +102,21 @@ static size_t parse_sds_page(const uint8_t *page, uint64_t page_base_off,
             break;
         }
 
-        if (len < 40u || pos + len > NTFS_SDS_CHUNK_SIZE ||
+        /* Valid Windows tombstone/skip entry: sec_id == 0 && hash == 0 && in-bounds len */
+        if (sec_id == 0u && hash == 0u && len >= NTFS_SDS_HDR_SIZE &&
+            len <= 0x20000u && pos + len <= valid_len) {
+            used_end = pos + len;
+            pos = NTFS_ALIGN16(pos + len);
+            continue;
+        }
+
+        if (len < 40u || len > 0x20000u || pos + len > valid_len ||
             off != page_base_off + pos || sec_id < NTFS_SEC_ID_FIRST_VALID) {
             bad++;
+            if (len >= NTFS_SDS_HDR_SIZE && pos + len <= valid_len) {
+                pos = NTFS_ALIGN16(pos + len);
+                continue;
+            }
             break;
         }
 
@@ -109,6 +130,7 @@ static size_t parse_sds_page(const uint8_t *page, uint64_t page_base_off,
         }
 
         valid++;
+        used_end = pos + len;
         if (out_tbl != NULL && !sds_table_has_id(out_tbl, sec_id)) {
             ntfs_sd_hdr_t h;
             h.hash = hash;
@@ -121,6 +143,9 @@ static size_t parse_sds_page(const uint8_t *page, uint64_t page_base_off,
         pos = NTFS_ALIGN16(pos + len);
     }
 
+    if (out_used_end != NULL) {
+        *out_used_end = used_end;
+    }
     if (out_valid != NULL) {
         *out_valid = valid;
     }
@@ -140,7 +165,8 @@ static ntfs_err_t write_compacted_sds(ntfs_attr_handle_t *sds_attr, sds_table_t 
     for (size_t i = 0; i < tbl->count; i++) {
         uint32_t entry_len = NTFS_SDS_HDR_SIZE + tbl->entries[i].sd_len;
         size_t aligned_len = NTFS_ALIGN16(entry_len);
-        if (pos + aligned_len > NTFS_SDS_CHUNK_SIZE) {
+        /* Reserve >= 20-byte zero terminator at end of every 256 KiB chunk */
+        if (pos + aligned_len + NTFS_SDS_HDR_SIZE > NTFS_SDS_CHUNK_SIZE) {
             uint64_t master_off = pair_idx * NTFS_SDS_MIRROR_STRIDE;
             uint64_t mirror_off = master_off + NTFS_SDS_CHUNK_SIZE;
             size_t w1 = 0, w2 = 0;
@@ -166,11 +192,15 @@ static ntfs_err_t write_compacted_sds(ntfs_attr_handle_t *sds_attr, sds_table_t 
         uint64_t master_off = pair_idx * NTFS_SDS_MIRROR_STRIDE;
         uint64_t mirror_off = master_off + NTFS_SDS_CHUNK_SIZE;
         size_t w1 = 0, w2 = 0;
-        if (ntfs_attr_pwrite(sds_attr, page, NTFS_SDS_CHUNK_SIZE, master_off, &w1) != NTFS_OK ||
-            ntfs_attr_pwrite(sds_attr, page, NTFS_SDS_CHUNK_SIZE, mirror_off, &w2) != NTFS_OK) {
+        if (ntfs_attr_pwrite(sds_attr, page, NTFS_SDS_CHUNK_SIZE, master_off, &w1) != NTFS_OK) {
+            err = NTFS_ERR_IO;
+        } else if (pos > 0 &&
+                   ntfs_attr_pwrite(sds_attr, page, pos, mirror_off, &w2) != NTFS_OK) {
             err = NTFS_ERR_IO;
         } else {
-            uint64_t final_size = (pair_idx + 1ULL) * NTFS_SDS_MIRROR_STRIDE;
+            uint64_t final_size = (pos > 0)
+                                      ? (pair_idx * NTFS_SDS_MIRROR_STRIDE + NTFS_SDS_CHUNK_SIZE + pos)
+                                      : (pair_idx * NTFS_SDS_MIRROR_STRIDE + NTFS_SDS_CHUNK_SIZE);
             err = ntfs_attr_truncate(sds_attr, final_size);
         }
     }
@@ -184,7 +214,8 @@ static ntfs_err_t write_compacted_sds(ntfs_attr_handle_t *sds_attr, sds_table_t 
  * ========================================================================== */
 
 static bool count_view_node_entries(ntfs_volume_t *vol, ntfs_attr_handle_t *alloc_attr,
-                                    bool has_alloc, const uint8_t *entries, size_t len,
+                                    bool has_alloc, uint32_t blk_sz,
+                                    const uint8_t *entries, size_t len,
                                     uint32_t depth, size_t *out_count) {
     if (depth > NTFS_INDEX_MAX_DEPTH) {
         return false;
@@ -198,13 +229,17 @@ static bool count_view_node_entries(ntfs_volume_t *vol, ntfs_attr_handle_t *allo
             return false;
         }
         if ((ie.flags & NTFS_IE_NODE) != 0) {
-            if (!has_alloc) {
+            if (!has_alloc || blk_sz < 512u || blk_sz > 65536u || (blk_sz & 511u) != 0u ||
+                ie.subnode_vcn < 0) {
                 return false;
             }
-            uint32_t blk_sz = vol->boot.index_block_size;
-            uint64_t blk_off = ntfs_index_vcn_to_offset(vol, ie.subnode_vcn);
+            uint64_t vcn_unit = (blk_sz >= vol->boot.bytes_per_cluster)
+                                    ? (uint64_t)vol->boot.bytes_per_cluster
+                                    : 512ULL;
+            uint64_t blk_off = 0;
             uint64_t blk_end = 0;
-            if (blk_off == UINT64_MAX || !ntfs_add_u64(blk_off, blk_sz, &blk_end) ||
+            if (!ntfs_mul_u64((uint64_t)ie.subnode_vcn, vcn_unit, &blk_off) ||
+                !ntfs_add_u64(blk_off, blk_sz, &blk_end) ||
                 blk_end > alloc_attr->data_size) {
                 return false;
             }
@@ -225,7 +260,7 @@ static bool count_view_node_entries(ntfs_volume_t *vol, ntfs_attr_handle_t *allo
                       0x18u + bh.header.index_length <= blk_sz);
             }
             if (ok) {
-                ok = count_view_node_entries(vol, alloc_attr, has_alloc,
+                ok = count_view_node_entries(vol, alloc_attr, has_alloc, blk_sz,
                                              blk + 0x18u + bh.header.entries_offset,
                                              bh.header.index_length - bh.header.entries_offset,
                                              depth + 1u, out_count);
@@ -345,6 +380,7 @@ static bool verify_secure_index_structure(chkdsk_ctx_t *ctx, const uint8_t *idx_
     }
 
     bool ok = count_view_node_entries(vol, has_alloc ? &alloc_attr : NULL, has_alloc,
+                                      ir.index_block_size,
                                       ir_val + 16u + ir.header.entries_offset,
                                       ir.header.index_length - ir.header.entries_offset,
                                       0u, out_count);
@@ -553,12 +589,16 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
         return err;
     }
 
+    uint32_t idx_blk_sz = 4096u;
+    uint8_t idx_cpib = (uint8_t)((idx_blk_sz >= vol->boot.bytes_per_cluster)
+                                     ? (idx_blk_sz / vol->boot.bytes_per_cluster)
+                                     : (idx_blk_sz / 512u));
     uint8_t root_val[48];
     memset(root_val, 0, sizeof(root_val));
     ntfs_put_le32(root_val + 0, 0u);
     ntfs_put_le32(root_val + 4, collation);
-    ntfs_put_le32(root_val + 8, vol->boot.index_block_size);
-    root_val[12] = (uint8_t)vol->boot.clusters_per_index_block;
+    ntfs_put_le32(root_val + 8, idx_blk_sz);
+    root_val[12] = idx_cpib;
     ntfs_put_le32(root_val + 16, 16u);
     ntfs_put_le32(root_val + 20, 32u);
     ntfs_put_le32(root_val + 24, 32u);
@@ -821,15 +861,7 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
     free(frs);
 
     if (err == NTFS_OK) {
-        if (vol->alloc != NULL) {
-            if (old_alloc_rl.count > 0) {
-                (void)ntfs_free_clusters(vol->alloc, &old_alloc_rl);
-            }
-            if (old_bm_rl.count > 0) {
-                (void)ntfs_free_clusters(vol->alloc, &old_bm_rl);
-            }
-        }
-        /* Re-insert every verified $SDS entry */
+        /* Re-insert every verified $SDS entry (free old clusters only after all inserts succeed) */
         for (size_t i = 0; i < tbl->count && err == NTFS_OK; i++) {
             const ntfs_sd_hdr_t *h = &tbl->entries[i].hdr;
             uint8_t hdr_bytes[20];
@@ -844,15 +876,17 @@ static ntfs_err_t rebuild_secure_index(chkdsk_ctx_t *ctx, const uint8_t *idx_nam
                 uint8_t key[8];
                 ntfs_put_le32(key + 0, h->hash);
                 ntfs_put_le32(key + 4, h->security_id);
-                uint8_t sdh_data[24];
-                memcpy(sdh_data, hdr_bytes, 20u);
-                sdh_data[20] = 'I';
-                sdh_data[21] = 'I';
-                sdh_data[22] = 0u;
-                sdh_data[23] = 0u;
                 err = ntfs_view_index_insert(vol, NTFS_MFT_SECURE, idx_name, 4u,
                                              collation, key, sizeof(key),
-                                             sdh_data, sizeof(sdh_data));
+                                             hdr_bytes, sizeof(hdr_bytes));
+            }
+        }
+        if (err == NTFS_OK && vol->alloc != NULL) {
+            if (old_alloc_rl.count > 0) {
+                (void)ntfs_free_clusters(vol->alloc, &old_alloc_rl);
+            }
+            if (old_bm_rl.count > 0) {
+                (void)ntfs_free_clusters(vol->alloc, &old_bm_rl);
             }
         }
     }
@@ -910,22 +944,7 @@ static void sync_sii_and_sdh_indexes(chkdsk_ctx_t *ctx, const sds_table_t *tbl, 
         }
     }
 
-    if (sii_need_rebuild) {
-        bool fixed = false;
-        if (ctx->opts.fix) {
-            if (rebuild_secure_index(ctx, k_sii_utf16le, NTFS_COLLATION_NTOFS_ULONG,
-                                     tbl, false) == NTFS_OK) {
-                fixed = true;
-                ctx->stat_sd_repaired++;
-            }
-        }
-        if (!force_rebuild || !fixed) {
-            chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, fixed, NTFS_MFT_SECURE,
-                               "$Secure:$SII index mismatch or corruption (%s with %zu entries).",
-                               fixed ? "rebuilt" : "needs rebuild", tbl->count);
-        }
-    }
-
+    /* Rebuild $SDH before $SII to preserve natural NTFS (type, name) order in MFT #9 */
     if (sdh_need_rebuild) {
         bool fixed = false;
         if (ctx->opts.fix) {
@@ -938,6 +957,22 @@ static void sync_sii_and_sdh_indexes(chkdsk_ctx_t *ctx, const sds_table_t *tbl, 
         if (!force_rebuild || !fixed) {
             chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, fixed, NTFS_MFT_SECURE,
                                "$Secure:$SDH index mismatch or corruption (%s with %zu entries).",
+                               fixed ? "rebuilt" : "needs rebuild", tbl->count);
+        }
+    }
+
+    if (sii_need_rebuild) {
+        bool fixed = false;
+        if (ctx->opts.fix) {
+            if (rebuild_secure_index(ctx, k_sii_utf16le, NTFS_COLLATION_NTOFS_ULONG,
+                                     tbl, false) == NTFS_OK) {
+                fixed = true;
+                ctx->stat_sd_repaired++;
+            }
+        }
+        if (!force_rebuild || !fixed) {
+            chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, fixed, NTFS_MFT_SECURE,
+                               "$Secure:$SII index mismatch or corruption (%s with %zu entries).",
                                fixed ? "rebuilt" : "needs rebuild", tbl->count);
         }
     }
@@ -977,20 +1012,61 @@ ntfs_err_t chkdsk_stage3(chkdsk_ctx_t *ctx) {
     for (uint64_t p = 0; p < num_pairs; p++) {
         uint64_t m_off = p * NTFS_SDS_MIRROR_STRIDE;
         uint64_t r_off = m_off + NTFS_SDS_CHUNK_SIZE;
+        size_t m_len = (sds_attr.data_size > m_off)
+                           ? ((sds_attr.data_size - m_off < NTFS_SDS_CHUNK_SIZE)
+                                  ? (size_t)(sds_attr.data_size - m_off)
+                                  : NTFS_SDS_CHUNK_SIZE)
+                           : 0u;
+        size_t r_len = (sds_attr.data_size > r_off)
+                           ? ((sds_attr.data_size - r_off < NTFS_SDS_CHUNK_SIZE)
+                                  ? (size_t)(sds_attr.data_size - r_off)
+                                  : NTFS_SDS_CHUNK_SIZE)
+                           : 0u;
+        if (m_len == 0u && r_len == 0u) {
+            break;
+        }
         memset(master, 0, NTFS_SDS_CHUNK_SIZE);
         memset(mirror, 0, NTFS_SDS_CHUNK_SIZE);
 
         size_t got_m = 0, got_r = 0;
-        bool m_ok = (ntfs_attr_pread(&sds_attr, master, NTFS_SDS_CHUNK_SIZE, m_off, &got_m) == NTFS_OK);
-        bool r_ok = (r_off < sds_attr.data_size) &&
-                    (ntfs_attr_pread(&sds_attr, mirror, NTFS_SDS_CHUNK_SIZE, r_off, &got_r) == NTFS_OK);
+        bool m_ok = (m_len > 0u) &&
+                    (ntfs_attr_pread(&sds_attr, master, m_len, m_off, &got_m) == NTFS_OK &&
+                     got_m == m_len);
+        bool r_ok = (r_len > 0u) &&
+                    (ntfs_attr_pread(&sds_attr, mirror, r_len, r_off, &got_r) == NTFS_OK &&
+                     got_r == r_len);
 
         bool m_tail_dirty = false;
         bool r_tail_dirty = false;
+        size_t m_tail_pos = m_len;
+        size_t r_tail_pos = r_len;
+        size_t m_used_end = 0;
+        size_t r_used_end = 0;
         size_t m_valid = 0;
         size_t r_valid = 0;
-        size_t m_bad = m_ok ? parse_sds_page(master, m_off, NULL, &m_tail_dirty, &m_valid) : 999u;
-        size_t r_bad = r_ok ? parse_sds_page(mirror, m_off, NULL, &r_tail_dirty, &r_valid) : 999u;
+        size_t m_bad = m_ok ? parse_sds_page(master, m_len, m_off, NULL, &m_tail_dirty, &m_tail_pos, &m_used_end, &m_valid) : 999u;
+        size_t r_bad = r_ok ? parse_sds_page(mirror, r_len, m_off, NULL, &r_tail_dirty, &r_tail_pos, &r_used_end, &r_valid) : 999u;
+        (void)r_used_end;
+
+        /*
+         * On a healthy Windows/mkfs.ntfs final pair, data_size = p*0x80000 + 0x40000 + used_end,
+         * so m_used_end <= r_len and sync_len == r_len (never flagging harmless slack or 16B alignment
+         * padding past r_len). If a crash left master ahead of a truncated mirror (m_used_end > r_len),
+         * sync_len extends to m_used_end so no valid SDs are dropped.
+         */
+        size_t sync_len = (m_ok && m_used_end > r_len) ? m_used_end : r_len;
+        if (sync_len == 0u) {
+            sync_len = m_len;
+        }
+        if (m_ok) {
+            m_tail_dirty = false;
+            for (size_t z = m_tail_pos; z < sync_len; z++) {
+                if (master[z] != 0u) {
+                    m_tail_dirty = true;
+                    break;
+                }
+            }
+        }
 
         bool choose_mirror = r_ok &&
                              (!m_ok || r_valid > m_valid ||
@@ -998,12 +1074,15 @@ ntfs_err_t chkdsk_stage3(chkdsk_ctx_t *ctx) {
                                (r_bad < m_bad || (r_bad == m_bad && m_tail_dirty && !r_tail_dirty))));
 
         const uint8_t *chosen = master;
+        size_t chosen_len = m_len;
         if (choose_mirror) {
             chosen = mirror;
+            chosen_len = r_len;
             bool fixed = false;
             if (ctx->opts.fix) {
                 size_t w = 0;
-                if (ntfs_attr_pwrite(&sds_attr, mirror, NTFS_SDS_CHUNK_SIZE, m_off, &w) == NTFS_OK) {
+                if (ntfs_attr_pwrite(&sds_attr, mirror, r_len, m_off, &w) == NTFS_OK &&
+                    w == r_len) {
                     fixed = true;
                     ctx->stat_sd_repaired++;
                 }
@@ -1011,13 +1090,17 @@ ntfs_err_t chkdsk_stage3(chkdsk_ctx_t *ctx) {
             chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, fixed, NTFS_MFT_SECURE,
                                "$Secure:$SDS master block %llu corrupt/truncated; restored from mirror copy.",
                                (unsigned long long)p);
-        } else if (m_ok && (!r_ok || memcmp(master, mirror, NTFS_SDS_CHUNK_SIZE) != 0)) {
+        } else if (m_ok && (!r_ok || r_len < sync_len || memcmp(master, mirror, sync_len) != 0)) {
             bool fixed = false;
             if (ctx->opts.fix) {
                 size_t w = 0;
-                if (ntfs_attr_pwrite(&sds_attr, master, NTFS_SDS_CHUNK_SIZE, r_off, &w) == NTFS_OK) {
+                if (ntfs_attr_pwrite(&sds_attr, master, sync_len, r_off, &w) == NTFS_OK &&
+                    w == sync_len) {
                     fixed = true;
                     ctx->stat_sd_repaired++;
+                    if (sync_len > r_len) {
+                        r_len = sync_len;
+                    }
                 }
             }
             chkdsk_add_finding(ctx, 3, CHKDSK_SEV_ERROR, fixed, NTFS_MFT_SECURE,
@@ -1027,17 +1110,44 @@ ntfs_err_t chkdsk_stage3(chkdsk_ctx_t *ctx) {
 
         size_t chosen_bad = (chosen == master) ? m_bad : r_bad;
         bool chosen_tail_dirty = (chosen == master) ? m_tail_dirty : r_tail_dirty;
-        if (chosen_bad > 0 || chosen_tail_dirty) {
+        size_t chosen_tail_pos = (chosen == master) ? m_tail_pos : r_tail_pos;
+        if (chosen_bad > 0) {
             need_rewrite_sds = true;
+        } else if (chosen_tail_dirty && chosen_tail_pos < sync_len) {
+            /* Zero trailing slack in-place without shifting offsets or forcing $SII/$SDH rebuild */
+            size_t m_zlen = (chosen_tail_pos < m_len) ? (m_len - chosen_tail_pos) : 0u;
+            size_t r_zlen = (chosen_tail_pos < r_len) ? (r_len - chosen_tail_pos) : 0u;
+            size_t max_zlen = (m_zlen > r_zlen) ? m_zlen : r_zlen;
+            bool fixed = false;
+            if (ctx->opts.fix && max_zlen > 0u) {
+                uint8_t *zeros = (uint8_t *)calloc(1, max_zlen);
+                if (zeros != NULL) {
+                    size_t w1 = 0, w2 = 0;
+                    bool ok1 = (m_zlen == 0u) ||
+                               (ntfs_attr_pwrite(&sds_attr, zeros, m_zlen, m_off + chosen_tail_pos, &w1) == NTFS_OK &&
+                                w1 == m_zlen);
+                    bool ok2 = (r_zlen == 0u) ||
+                               (ntfs_attr_pwrite(&sds_attr, zeros, r_zlen, r_off + chosen_tail_pos, &w2) == NTFS_OK &&
+                                w2 == r_zlen);
+                    if (ok1 && ok2) {
+                        fixed = true;
+                        ctx->stat_sd_repaired++;
+                    }
+                    free(zeros);
+                }
+            }
+            chkdsk_add_finding(ctx, 3, CHKDSK_SEV_MINOR, fixed, NTFS_MFT_SECURE,
+                               "Zeroed trailing slack in $Secure:$SDS block %llu.",
+                               (unsigned long long)p);
         }
         bool tmp_tail = false;
-        (void)parse_sds_page(chosen, m_off, &tbl, &tmp_tail, NULL);
+        (void)parse_sds_page(chosen, chosen_len, m_off, &tbl, &tmp_tail, NULL, NULL, NULL);
     }
 
     free(master);
     free(mirror);
 
-    /* Check per-file security_id references & synthesize defaults for undefined IDs */
+    /* Check per-file security_id references & synthesize defaults only for truly undefined IDs */
     uint8_t def_sd[256];
     size_t def_sd_len = 0;
     bool have_def_sd = (ntfs_sd_build_default(false, def_sd, sizeof(def_sd), &def_sd_len) == NTFS_OK);
@@ -1048,6 +1158,33 @@ ntfs_err_t chkdsk_stage3(chkdsk_ctx_t *ctx) {
             continue;
         }
         if (!sds_table_has_id(&tbl, sid)) {
+            /* Safety guard: try live $SII+$SDS lookup before ever synthesizing def_sd */
+            size_t fb_cap = 0x20000u - NTFS_SDS_HDR_SIZE;
+            uint8_t *fb_sd = (uint8_t *)malloc(fb_cap);
+            size_t fb_len = 0;
+            uint8_t sii_key[4];
+            uint8_t sii_hdr[32];
+            size_t sii_len = 0;
+            ntfs_put_le32(sii_key, sid);
+            if (fb_sd != NULL &&
+                ntfs_view_index_lookup(ctx->vol, NTFS_MFT_SECURE, k_sii_utf16le, 4u,
+                                       NTFS_COLLATION_NTOFS_ULONG, sii_key, sizeof(sii_key),
+                                       sii_hdr, sizeof(sii_hdr), &sii_len) == NTFS_OK &&
+                sii_len >= 20u &&
+                ntfs_secure_lookup(ctx->vol, sid, fb_sd, fb_cap, &fb_len) == NTFS_OK &&
+                fb_len > 0 && fb_len <= fb_cap &&
+                ntfs_sd_validate(fb_sd, (uint32_t)fb_len) == NTFS_OK) {
+                ntfs_sd_hdr_t fh;
+                fh.hash = ntfs_sd_hash(fb_sd, (uint32_t)fb_len);
+                fh.security_id = sid;
+                fh.offset = ntfs_le64(sii_hdr + 8u);
+                fh.length = NTFS_SDS_HDR_SIZE + (uint32_t)fb_len;
+                (void)sds_table_add(&tbl, &fh, fb_sd, (uint32_t)fb_len);
+                free(fb_sd);
+                continue;
+            }
+            free(fb_sd);
+
             bool fixed = false;
             if (ctx->opts.fix && have_def_sd) {
                 ntfs_sd_hdr_t h;

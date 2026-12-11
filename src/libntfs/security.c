@@ -68,7 +68,7 @@ static bool validate_acl(const uint8_t *buf, size_t off, size_t total) {
     uint8_t  rev       = buf[off + 0];
     uint16_t acl_size  = ntfs_le16(buf + off + 2);
     uint16_t ace_count = ntfs_le16(buf + off + 4);
-    if ((rev != 2u && rev != 4u) || acl_size < 8u) {
+    if (rev < 2u || rev > 4u || acl_size < 8u) {
         return false;
     }
     if (!ntfs_range_ok(off, acl_size, total)) {
@@ -90,7 +90,7 @@ static bool validate_acl(const uint8_t *buf, size_t off, size_t total) {
 }
 
 ntfs_err_t ntfs_sd_validate(const uint8_t *sd, size_t sd_len) {
-    if (!sd || sd_len < 20u || sd_len > 65536u) {
+    if (!sd || sd_len < 20u || sd_len > (0x20000u - NTFS_SDS_HDR_SIZE)) {
         return NTFS_ERR_CORRUPT;
     }
     uint8_t  rev       = sd[0x00];
@@ -246,7 +246,7 @@ ntfs_err_t ntfs_secure_lookup(ntfs_volume_t *vol, uint32_t security_id,
     parse_sd_hdr(sii_data, &idx_hdr);
     if (idx_hdr.security_id != security_id ||
         idx_hdr.length < NTFS_SDS_HDR_SIZE + 20u ||
-        idx_hdr.length > 65536u + NTFS_SDS_HDR_SIZE) {
+        idx_hdr.length > 0x20000u) {
         return NTFS_ERR_CORRUPT;
     }
 
@@ -362,13 +362,19 @@ ntfs_err_t ntfs_secure_insert(ntfs_volume_t *vol, const uint8_t *sd, size_t sd_l
         while (pos + NTFS_SDS_HDR_SIZE <= nread) {
             ntfs_sd_hdr_t h;
             parse_sd_hdr(chunk + pos, &h);
-            if (h.length == 0u) {
+            if (h.length == 0u && h.hash == 0u && h.security_id == 0u) {
                 append_off = base + pos;
                 break;
             }
-            if (h.length < NTFS_SDS_HDR_SIZE || pos + h.length > nread) {
+            if (h.length < NTFS_SDS_HDR_SIZE || h.length > 0x20000u || pos + h.length > nread) {
                 append_off = base + pos;
                 break;
+            }
+            /* Skip valid Windows tombstone/filler entries (sec_id < FIRST_VALID, e.g. 0) */
+            if (h.security_id < NTFS_SEC_ID_FIRST_VALID) {
+                pos = NTFS_ALIGN16(pos + h.length);
+                append_off = base + pos;
+                continue;
             }
             if (h.security_id > max_sec_id) {
                 max_sec_id = h.security_id;
@@ -391,12 +397,10 @@ ntfs_err_t ntfs_secure_insert(ntfs_volume_t *vol, const uint8_t *sd, size_t sd_l
                             check_key, sizeof(check_key), rep_sii, sizeof(rep_sii));
                         if (sii_chk == NTFS_OK || sii_chk == NTFS_ERR_EXIST) {
                             uint8_t rep_sdh_k[8];
-                            uint8_t rep_sdh_v[24];
+                            uint8_t rep_sdh_v[20];
                             ntfs_put_le32(rep_sdh_k + 0, h.hash);
                             ntfs_put_le32(rep_sdh_k + 4, h.security_id);
                             write_sd_hdr(rep_sdh_v, &h);
-                            rep_sdh_v[20] = 'I'; rep_sdh_v[21] = 'I';
-                            rep_sdh_v[22] = 0;   rep_sdh_v[23] = 0;
                             ntfs_err_t sdh_chk = ntfs_view_index_insert(
                                 vol, NTFS_MFT_SECURE, NTFS_NAME_SDH, 4u,
                                 NTFS_COLLATION_NTOFS_SECURITY_HASH,
@@ -433,7 +437,8 @@ ntfs_err_t ntfs_secure_insert(ntfs_volume_t *vol, const uint8_t *sd, size_t sd_l
     uint32_t entry_len   = (uint32_t)(NTFS_SDS_HDR_SIZE + sd_len);
     size_t   aligned_len = NTFS_ALIGN16(entry_len);
     uint64_t in_chunk    = append_off % NTFS_SDS_MIRROR_STRIDE;
-    if (in_chunk >= NTFS_SDS_CHUNK_SIZE || in_chunk + aligned_len > NTFS_SDS_CHUNK_SIZE) {
+    if (in_chunk >= NTFS_SDS_CHUNK_SIZE ||
+        in_chunk + aligned_len + NTFS_SDS_HDR_SIZE > NTFS_SDS_CHUNK_SIZE) {
         append_off = ((append_off / NTFS_SDS_MIRROR_STRIDE) + 1u) * NTFS_SDS_MIRROR_STRIDE;
     }
 
@@ -496,13 +501,12 @@ ntfs_err_t ntfs_secure_insert(ntfs_volume_t *vol, const uint8_t *sd, size_t sd_l
         return err;
     }
 
-    /* Insert into $SDH (key = (hash, sec_id), data = 20B header + "II\0\0") */
+    /* Insert into $SDH (key = (hash, sec_id), data = 20B SECURITY_DESCRIPTOR_HEADER) */
     uint8_t sdh_key[8];
-    uint8_t sdh_val[24];
+    uint8_t sdh_val[20];
     ntfs_put_le32(sdh_key + 0, hash);
     ntfs_put_le32(sdh_key + 4, new_sec_id);
     write_sd_hdr(sdh_val, &new_hdr);
-    sdh_val[20] = 'I'; sdh_val[21] = 'I'; sdh_val[22] = 0; sdh_val[23] = 0;
     err = ntfs_view_index_insert(vol, NTFS_MFT_SECURE, NTFS_NAME_SDH, 4u,
                                  NTFS_COLLATION_NTOFS_SECURITY_HASH,
                                  sdh_key, sizeof(sdh_key),

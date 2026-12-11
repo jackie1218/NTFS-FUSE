@@ -309,23 +309,23 @@ void chkdsk_report_summary(const chkdsk_ctx_t *ctx, chkdsk_exit_code_t exit_code
 
     printf("\n");
     if (exit_code == CHKDSK_EXIT_SUCCESS) {
-        printf("Windows has scanned the file system and found no problems.\n");
+        printf("ntfs-chkdsk has scanned the file system and found no problems.\n");
         printf("No further action is required.\n\n");
     } else if (exit_code == CHKDSK_EXIT_ERRS_FIXED) {
-        printf("Windows has made corrections to the file system.\n");
+        printf("ntfs-chkdsk has made corrections to the file system.\n");
         printf("No further action is required.\n\n");
     } else if (exit_code == CHKDSK_EXIT_MINOR_ERRS) {
         if (ctx->opts.fix) {
-            printf("Windows has made minor cleanup corrections to the file system.\n\n");
+            printf("ntfs-chkdsk has made minor cleanup corrections to the file system.\n\n");
         } else {
-            printf("Minor inconsistencies were found; run with /F to clean up.\n\n");
+            printf("ntfs-chkdsk found minor inconsistencies; run with /F (or -f / --fix) to clean up.\n\n");
         }
     } else {
         if (!ctx->opts.fix && ctx->errors_found) {
-            printf("Errors found. CHKDSK cannot continue in read-only mode.\n");
+            printf("Errors found. ntfs-chkdsk cannot continue in read-only mode.\n");
             printf("Run with /F (or -f / --fix) to repair the volume.\n\n");
         } else {
-            printf("CHKDSK encountered errors that could not be fixed.\n\n");
+            printf("ntfs-chkdsk encountered errors that could not be fixed.\n\n");
         }
     }
 

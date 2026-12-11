@@ -60,6 +60,20 @@ else()
 endif()
 set_tests_properties(unit.dataloss_reg PROPERTIES LABELS "unit;dataloss")
 
+# Real-world Windows 10/11 LFS 2.0 $LogFile & $Secure NT ACL Compatibility Suite
+add_executable(test_win11_compat unit/test_win11_compat.c)
+target_link_libraries(test_win11_compat PRIVATE
+    ntfs_test_common
+    ntfs::libntfs
+    ntfs_compile_opts
+)
+if(TARGET ntfs-chkdsk)
+    add_test(NAME unit.win11_compat COMMAND test_win11_compat $<TARGET_FILE:ntfs-chkdsk>)
+else()
+    add_test(NAME unit.win11_compat COMMAND test_win11_compat)
+endif()
+set_tests_properties(unit.win11_compat PROPERTIES LABELS "unit;win11")
+
 # Tier 3: ntfs-chkdsk Corruption Injection & Repair E2E Suite
 add_executable(ntfs_corrupt chkdsk/ntfs_corrupt.c)
 target_link_libraries(ntfs_corrupt PRIVATE

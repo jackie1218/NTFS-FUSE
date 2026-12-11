@@ -153,14 +153,42 @@ static ntfs_err_t record_crosslink(chkdsk_ctx_t *ctx, ntfs_lcn_t lcn, uint64_t l
     return NTFS_OK;
 }
 
-/* Sort attributes inside an unfixed-up FRS in non-decreasing type order (no fixed count cap) */
-static bool sort_frs_attributes(uint8_t *frs, size_t frs_size, uint16_t attrs_off) {
-    typedef struct attr_slice {
-        uint32_t type;
-        size_t   off;
-        size_t   len;
-    } attr_slice_t;
+typedef struct attr_slice {
+    uint32_t   type;
+    uint8_t    name_len;
+    uint16_t   name_off;
+    uint8_t    non_resident;
+    ntfs_vcn_t lowest_vcn;
+    size_t     off;
+    size_t     len;
+} attr_slice_t;
 
+static int cmp_attr_slices(const uint8_t *frs, const ntfs_upcase_t *upcase,
+                           const attr_slice_t *a, const attr_slice_t *b) {
+    if (a->type != b->type) {
+        return (a->type < b->type) ? -1 : 1;
+    }
+    const uint8_t *na = (a->name_len > 0 && ntfs_range_ok(a->name_off, (size_t)a->name_len * 2u, a->len))
+                            ? (frs + a->off + a->name_off)
+                            : NULL;
+    const uint8_t *nb = (b->name_len > 0 && ntfs_range_ok(b->name_off, (size_t)b->name_len * 2u, b->len))
+                            ? (frs + b->off + b->name_off)
+                            : NULL;
+    uint8_t la = (na != NULL) ? a->name_len : 0u;
+    uint8_t lb = (nb != NULL) ? b->name_len : 0u;
+    int nc = ntfs_upcase_cmp_utf16le(upcase, na, la, nb, lb);
+    if (nc != 0) {
+        return nc;
+    }
+    if (a->non_resident && b->non_resident && a->lowest_vcn != b->lowest_vcn) {
+        return (a->lowest_vcn < b->lowest_vcn) ? -1 : 1;
+    }
+    return 0;
+}
+
+/* Sort attributes inside an unfixed-up FRS in (type, upcase(name), lowest_vcn) order */
+static bool sort_frs_attributes(uint8_t *frs, size_t frs_size, uint16_t attrs_off,
+                                const ntfs_upcase_t *upcase) {
     size_t max_slices = frs_size / 16u + 1u;
     attr_slice_t *slices = (attr_slice_t *)malloc(max_slices * sizeof(*slices));
     if (slices == NULL) {
@@ -176,20 +204,25 @@ static bool sort_frs_attributes(uint8_t *frs, size_t frs_size, uint16_t attrs_of
         if (type == NTFS_AT_END) {
             break;
         }
-        if (off + 8u > frs_size) {
+        if (off + 16u > frs_size) {
             break;
         }
         uint32_t alen = ntfs_le32(frs + off + 4u);
         if (alen < 16u || (alen & 7u) != 0 || off + alen > frs_size - 4u) {
             break;
         }
-        if (count > 0 && type < slices[count - 1].type) {
+        attr_slice_t cur;
+        cur.type = type;
+        cur.non_resident = frs[off + 8u];
+        cur.name_len = frs[off + 9u];
+        cur.name_off = ntfs_le16(frs + off + 10u);
+        cur.lowest_vcn = (cur.non_resident && alen >= 24u) ? ntfs_sle64(frs + off + 16u) : 0;
+        cur.off = off;
+        cur.len = alen;
+        if (count > 0 && cmp_attr_slices(frs, upcase, &slices[count - 1], &cur) > 0) {
             unsorted = true;
         }
-        slices[count].type = type;
-        slices[count].off = off;
-        slices[count].len = alen;
-        count++;
+        slices[count++] = cur;
         off += alen;
     }
 
@@ -198,11 +231,11 @@ static bool sort_frs_attributes(uint8_t *frs, size_t frs_size, uint16_t attrs_of
         return false;
     }
 
-    /* Stable insertion sort by type */
+    /* Stable insertion sort by (type, upcase(name), lowest_vcn) */
     for (size_t i = 1; i < count; i++) {
         attr_slice_t key = slices[i];
         size_t j = i;
-        while (j > 0 && slices[j - 1].type > key.type) {
+        while (j > 0 && cmp_attr_slices(frs, upcase, &slices[j - 1], &key) > 0) {
             slices[j] = slices[j - 1];
             j--;
         }
@@ -1056,7 +1089,7 @@ ntfs_err_t chkdsk_stage1(chkdsk_ctx_t *ctx) {
             (void)ntfs_mft_write_hdr(frs, frs_size, &hdr);
         }
 
-        if (sort_frs_attributes(frs, frs_size, hdr.attrs_offset)) {
+        if (sort_frs_attributes(frs, frs_size, hdr.attrs_offset, &ctx->vol->upcase)) {
             dirty = true;
             (void)ntfs_mft_parse_hdr(frs, frs_size, &hdr);
             chkdsk_add_finding(ctx, 1, CHKDSK_SEV_ERROR, ctx->opts.fix, i,

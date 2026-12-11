@@ -179,21 +179,21 @@ ntfs_err_t ntfs_index_entry_parse(const uint8_t *buf, size_t avail,
     return NTFS_OK;
 }
 
-static uint64_t index_vcn_unit(const ntfs_volume_t *vol) {
+static uint64_t index_vcn_unit_for_block(const ntfs_volume_t *vol, uint32_t block_size) {
     if (!vol) {
         return 512u;
     }
-    if (vol->boot.index_block_size >= vol->boot.bytes_per_cluster) {
+    if (block_size >= vol->boot.bytes_per_cluster && vol->boot.bytes_per_cluster > 0u) {
         return (uint64_t)vol->boot.bytes_per_cluster;
     }
     return 512u;
 }
 
-uint64_t ntfs_index_vcn_to_offset(const ntfs_volume_t *vol, ntfs_vcn_t vcn) {
+static uint64_t idx_vcn_to_offset(const ntfs_volume_t *vol, uint32_t block_size, ntfs_vcn_t vcn) {
     if (vcn < 0) {
         return 0;
     }
-    uint64_t unit = index_vcn_unit(vol);
+    uint64_t unit = index_vcn_unit_for_block(vol, block_size);
     uint64_t off  = 0;
     if (!ntfs_mul_u64((uint64_t)vcn, unit, &off)) {
         return UINT64_MAX;
@@ -201,12 +201,23 @@ uint64_t ntfs_index_vcn_to_offset(const ntfs_volume_t *vol, ntfs_vcn_t vcn) {
     return off;
 }
 
-ntfs_vcn_t ntfs_index_offset_to_vcn(const ntfs_volume_t *vol, uint64_t byte_offset) {
-    uint64_t unit = index_vcn_unit(vol);
+static ntfs_vcn_t idx_offset_to_vcn(const ntfs_volume_t *vol, uint32_t block_size,
+                                    uint64_t byte_offset) {
+    uint64_t unit = index_vcn_unit_for_block(vol, block_size);
     if (unit == 0) {
         return 0;
     }
     return (ntfs_vcn_t)(byte_offset / unit);
+}
+
+uint64_t ntfs_index_vcn_to_offset(const ntfs_volume_t *vol, ntfs_vcn_t vcn) {
+    uint32_t bsz = vol ? vol->boot.index_block_size : 4096u;
+    return idx_vcn_to_offset(vol, bsz, vcn);
+}
+
+ntfs_vcn_t ntfs_index_offset_to_vcn(const ntfs_volume_t *vol, uint64_t byte_offset) {
+    uint32_t bsz = vol ? vol->boot.index_block_size : 4096u;
+    return idx_offset_to_vcn(vol, bsz, byte_offset);
 }
 
 /* ==========================================================================
@@ -552,7 +563,7 @@ static ntfs_err_t idx_read_block(idx_ctx_t *ctx, ntfs_vcn_t vcn, uint8_t *out_bu
         }
     }
 
-    uint64_t byte_off = ntfs_index_vcn_to_offset(ctx->vol, vcn);
+    uint64_t byte_off = idx_vcn_to_offset(ctx->vol, ctx->block_size, vcn);
     if (byte_off == UINT64_MAX) {
         return NTFS_ERR_CORRUPT;
     }
@@ -609,7 +620,7 @@ static ntfs_err_t idx_write_block(idx_ctx_t *ctx, ntfs_vcn_t vcn, const uint8_t 
         return NTFS_ERR_CORRUPT;
     }
 
-    uint64_t byte_off = ntfs_index_vcn_to_offset(ctx->vol, vcn);
+    uint64_t byte_off = idx_vcn_to_offset(ctx->vol, ctx->block_size, vcn);
     if (byte_off == UINT64_MAX) {
         return NTFS_ERR_CORRUPT;
     }
@@ -1510,6 +1521,21 @@ static ntfs_err_t idx_create_alloc_and_bitmap(idx_ctx_t *ctx,
             insert_off = aoff;
             break;
         }
+        if (ah.type == NTFS_AT_INDEX_ALLOCATION) {
+            int ncmp = 0;
+            if (ah.name_length > 0 && ctx->idx_name_len > 0 &&
+                ntfs_range_ok(aoff + ah.name_offset, (size_t)ah.name_length * 2u, ctx->frs_size)) {
+                ncmp = ntfs_upcase_cmp_utf16le(&ctx->vol->upcase,
+                                               ctx->frs + aoff + ah.name_offset, ah.name_length,
+                                               ctx->idx_name, ctx->idx_name_len);
+            } else if (ah.name_length != ctx->idx_name_len) {
+                ncmp = (ah.name_length > ctx->idx_name_len) ? 1 : -1;
+            }
+            if (ncmp > 0 || (ncmp == 0 && ah.lowest_vcn > 0)) {
+                insert_off = aoff;
+                break;
+            }
+        }
         insert_off = aoff + ah.length;
     }
 
@@ -1776,7 +1802,7 @@ static ntfs_err_t idx_alloc_block(idx_ctx_t *ctx, ntfs_vcn_t *out_vcn) {
         return err;
     }
 
-    ntfs_vcn_t vcn = ntfs_index_offset_to_vcn(ctx->vol, byte_off);
+    ntfs_vcn_t vcn = idx_offset_to_vcn(ctx->vol, ctx->block_size, byte_off);
 
     /* Ensure $INDEX_ALLOCATION covers [byte_off, byte_off + block_size) */
     if (end_off > ctx->alloc_attr.data_size) {
@@ -1817,7 +1843,7 @@ static ntfs_err_t idx_free_block(idx_ctx_t *ctx, ntfs_vcn_t vcn) {
     if (!ctx->has_bitmap || vcn < 0) {
         return NTFS_OK;
     }
-    uint64_t byte_off = ntfs_index_vcn_to_offset(ctx->vol, vcn);
+    uint64_t byte_off = idx_vcn_to_offset(ctx->vol, ctx->block_size, vcn);
     uint64_t blk_idx  = byte_off / ctx->block_size;
     uint64_t bm_byte  = blk_idx / 8u;
     if (bm_byte >= ctx->bitmap_attr.data_size) {
@@ -2272,7 +2298,8 @@ static ntfs_err_t idx_insert_at_level(idx_ctx_t *ctx,
             memcpy(blk + blk_ent_off + rel_ins + ent_len,
                    node->buf + ins_off, old_ent_len - rel_ins);
             bhdr.header.index_length = bhdr.header.entries_offset + (uint32_t)combined_len;
-            write_index_hdr(blk + 0x18u, &bhdr.header);
+            bhdr.header.flags = (node->hdr.flags & NTFS_INDEX_LARGE) ? NTFS_INDEX_LARGE : 0u;
+        write_index_hdr(blk + 0x18u, &bhdr.header);
 
             /* Build shrunk LARGE $INDEX_ROOT pointing to VCN 0 and promote atomically */
             uint8_t new_root_buf[56];
@@ -2356,6 +2383,7 @@ static ntfs_err_t idx_insert_at_level(idx_ctx_t *ctx,
             memcpy(blk + blk_ent_off, node->buf + old_ent_start, old_ent_len);
             bhdr.header.index_length = bhdr.header.entries_offset + (uint32_t)old_ent_len;
         }
+        bhdr.header.flags = (node->hdr.flags & NTFS_INDEX_LARGE) ? NTFS_INDEX_LARGE : 0u;
         write_index_hdr(blk + 0x18u, &bhdr.header);
         err = idx_write_block(ctx, new_vcn, blk);
         free(blk);
@@ -2536,6 +2564,10 @@ static ntfs_err_t idx_insert_at_level(idx_ctx_t *ctx,
     } else {
         ntfs_put_le16(l_end + 0x0C, NTFS_IE_END);
     }
+    lhdr.header.flags = ((node->hdr.flags & NTFS_INDEX_LARGE) != 0u ||
+                         (median_ent.flags & NTFS_IE_NODE) != 0u)
+                            ? NTFS_INDEX_LARGE
+                            : 0u;
     lhdr.header.index_length = lhdr.header.entries_offset + (uint32_t)(median_off + left_end_len);
     write_index_hdr(left_buf + 0x18u, &lhdr.header);
 
@@ -2573,6 +2605,9 @@ static ntfs_err_t idx_insert_at_level(idx_ctx_t *ctx,
         return NTFS_ERR_NOSPC;
     }
     memcpy(node->buf + ent_start, comb + right_start, right_len);
+    if ((median_ent.flags & NTFS_IE_NODE) != 0u) {
+        node->hdr.flags |= NTFS_INDEX_LARGE;
+    }
     node->hdr.index_length = node->hdr.entries_offset + (uint32_t)right_len;
     err = idx_save_node(ctx, node);
     if (err != NTFS_OK) {
@@ -4007,8 +4042,12 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
     memset(empty_root, 0, sizeof(empty_root));
     ntfs_put_le32(empty_root + 0x00, NTFS_AT_FILE_NAME);
     ntfs_put_le32(empty_root + 0x04, NTFS_COLLATION_FILENAME);
-    ntfs_put_le32(empty_root + 0x08, vol->boot.index_block_size);
-    empty_root[0x0C] = (uint8_t)vol->boot.clusters_per_index_block;
+    uint32_t ir_bpc = vol->boot.bytes_per_cluster;
+    uint32_t ir_bsz = vol->boot.index_block_size;
+    ntfs_put_le32(empty_root + 0x08, ir_bsz);
+    empty_root[0x0C] = (uint8_t)((ir_bsz >= ir_bpc && ir_bpc > 0u)
+                                     ? (ir_bsz / ir_bpc)
+                                     : (ir_bsz / 512u));
 
     ntfs_index_hdr_t rhdr;
     rhdr.entries_offset = 16u;
@@ -4111,7 +4150,14 @@ ntfs_err_t ntfs_dir_rebuild(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
                     continue;
                 }
 
-                if (!inserted_ir && etype > NTFS_AT_INDEX_ROOT) {
+                bool ir_comes_before = (etype > NTFS_AT_INDEX_ROOT);
+                if (!ir_comes_before && etype == NTFS_AT_INDEX_ROOT && ename_ln > 0 && ename_ptr) {
+                    if (ntfs_upcase_cmp_utf16le(&vol->upcase, ename_ptr, ename_ln,
+                                                NTFS_IDX_NAME_I30, 4u) > 0) {
+                        ir_comes_before = true;
+                    }
+                }
+                if (!inserted_ir && ir_comes_before) {
                     memcpy(new_al + new_al_len, ir_al_ent, sizeof(ir_al_ent));
                     new_al_len += sizeof(ir_al_ent);
                     inserted_ir = true;

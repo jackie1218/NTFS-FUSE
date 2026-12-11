@@ -530,6 +530,7 @@ ntfs_err_t chkdsk_preflight(chkdsk_ctx_t *ctx, bool *out_early_exit) {
         ntfs_journal_t *j = NULL;
         ntfs_err_t jerr = ntfs_journal_open(ctx->vol, &j);
         bool attempted_replay = false;
+        bool replay_failed = false;
         if (jerr == NTFS_OK && j != NULL) {
             ntfs_journal_status_t st;
             if (ntfs_journal_get_status(j, &st) == NTFS_OK) {
@@ -550,15 +551,18 @@ ntfs_err_t chkdsk_preflight(chkdsk_ctx_t *ctx, bool *out_early_exit) {
                                                (unsigned long long)redone, (unsigned long long)undone);
                         }
                     } else {
+                        replay_failed = true;
                         chkdsk_add_finding(ctx, 0, CHKDSK_SEV_ERROR, ctx->opts.fix, NTFS_MFT_LOGFILE,
-                                           "$LogFile replay failed (%s); will reset during finalization.",
-                                           ntfs_strerror(rerr));
+                                           "$LogFile replay failed (%s); %s.",
+                                           ntfs_strerror(rerr),
+                                           ctx->opts.fix ? "will reset during finalization"
+                                                         : "read-only mode; run with /F to reset");
                     }
                 }
             }
             ntfs_journal_close(j);
         } else if (jerr != NTFS_OK) {
-            chkdsk_add_finding(ctx, 0, CHKDSK_SEV_MINOR, false, NTFS_MFT_LOGFILE,
+            chkdsk_add_finding(ctx, 0, CHKDSK_SEV_MINOR, ctx->opts.fix, NTFS_MFT_LOGFILE,
                                "$LogFile could not be parsed (%s); skipping replay.",
                                ntfs_strerror(jerr));
         }
@@ -568,6 +572,27 @@ ntfs_err_t chkdsk_preflight(chkdsk_ctx_t *ctx, bool *out_early_exit) {
             ctx->vol->opts.read_only = true;
             (void)ntfs_volume_close(ctx->vol);
             ctx->vol = NULL;
+            if (!ctx->opts.fix && replay_failed && ctx->overlay_io != NULL) {
+                /* Discard half-replayed COW overlay pages before reopening volume in RO mode */
+                (void)ntfs_io_close(ctx->overlay_io);
+                ctx->overlay_io = NULL;
+                if (ntfs_io_open_cow_overlay(ctx->raw_io, 4096u, &ctx->overlay_io) == NTFS_OK) {
+                    ctx->active_io = ctx->overlay_io;
+                    uint8_t raw_sec0[4096];
+                    ntfs_boot_t tmp_boot;
+                    size_t bsz = ctx->boot.bytes_per_sector;
+                    if (bsz <= sizeof(raw_sec0) &&
+                        (ntfs_io_pread(ctx->raw_io, raw_sec0, bsz, 0) != NTFS_OK ||
+                         ntfs_boot_parse(raw_sec0, bsz, ctx->device_size, &tmp_boot) != NTFS_OK)) {
+                        uint8_t bkp[4096];
+                        if (ntfs_io_pread(ctx->raw_io, bkp, bsz, ctx->boot.backup_boot_offset) == NTFS_OK) {
+                            (void)ntfs_io_pwrite(ctx->overlay_io, bkp, bsz, 0);
+                        }
+                    }
+                } else {
+                    ctx->active_io = ctx->raw_io;
+                }
+            }
             ntfs_mount_opts_t reopen_opts;
             ntfs_mount_opts_default(&reopen_opts);
             reopen_opts.read_only = !ctx->opts.fix;

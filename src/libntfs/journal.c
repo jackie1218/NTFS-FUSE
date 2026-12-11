@@ -28,6 +28,11 @@ typedef struct ntfs_active_txn {
     ntfs_lsn_t undo_next_lsn;
 } ntfs_active_txn_t;
 
+typedef struct ro_tail_page {
+    uint64_t target_off;
+    uint8_t *data;
+} ro_tail_page_t;
+
 struct ntfs_journal {
     ntfs_volume_t    *vol;
     pthread_mutex_t   lock;
@@ -40,6 +45,7 @@ struct ntfs_journal {
     uint32_t          seq_number_bits;
     uint16_t          restart_offset;
     uint16_t          client_array_offset;
+    uint16_t          record_header_length;
     uint16_t          log_page_data_offset;
     uint16_t          restart_flags;
     uint32_t          open_count;
@@ -62,7 +68,13 @@ struct ntfs_journal {
     uint8_t          *tail_page;
     bool              tail_dirty;
     uint8_t           rstr_ping_pong; /* 0 or 1 */
-    uint8_t           tail_copy_slot; /* 2 or 3 */
+    uint8_t           tail_copy_slot; /* LFS 1.1: 2..3; LFS 2.0: 2..33 */
+
+    /* Cached $LogFile handle & RO reconciled tail-copy pages during recovery */
+    bool               lf_cached;
+    ntfs_attr_handle_t lf_attr;
+    ro_tail_page_t    *ro_tc_pages;
+    size_t             ro_tc_count;
 
     ntfs_active_txn_t txns[NTFS_LFS_MAX_ACTIVE_TXNS];
     uint32_t          next_txn_id;
@@ -74,12 +86,16 @@ struct ntfs_journal {
 
 static uint32_t calc_seq_number_bits(uint64_t file_size) {
     uint32_t bits = 0;
-    uint64_t v = 1u;
-    while (v < file_size && bits < 60u) {
-        v <<= 1u;
+    uint64_t tmp = file_size;
+    while (tmp > 0 && bits < 60u) {
+        tmp >>= 1u;
         bits++;
     }
-    return 64u - bits + 3u;
+    return 67u - bits;
+}
+
+static inline uint64_t ring_start_off(const ntfs_journal_t *j) {
+    return ((j->major_version >= 2u) ? 0x22ULL : 4ULL) * (uint64_t)j->log_page_size;
 }
 
 static inline uint64_t lsn_to_seq(const ntfs_journal_t *j, ntfs_lsn_t lsn) {
@@ -101,7 +117,7 @@ static uint64_t next_ring_page_off(const ntfs_journal_t *j, uint64_t page_off,
                                    uint64_t *io_seq) {
     uint64_t next = page_off + j->log_page_size;
     if (next >= j->file_size) {
-        next = (uint64_t)4u * j->log_page_size;
+        next = ring_start_off(j);
         if (io_seq != NULL) {
             (*io_seq)++;
         }
@@ -158,6 +174,53 @@ static ntfs_err_t logfile_pwrite(ntfs_volume_t *vol, const void *buf, size_t len
     return NTFS_OK;
 }
 
+static ntfs_err_t logfile_pread_j(ntfs_journal_t *j, void *buf, size_t len, uint64_t off) {
+    if (j != NULL && j->lf_cached) {
+        size_t got = 0;
+        ntfs_err_t err = ntfs_attr_pread(&j->lf_attr, buf, len, off, &got);
+        if (err != NTFS_OK) {
+            return err;
+        }
+        return (got < len) ? NTFS_ERR_JOURNAL : NTFS_OK;
+    }
+    return logfile_pread(j->vol, buf, len, off);
+}
+
+static void ro_tc_clear(ntfs_journal_t *j) {
+    if (j->ro_tc_pages != NULL) {
+        for (size_t i = 0; i < j->ro_tc_count; ++i) {
+            free(j->ro_tc_pages[i].data);
+        }
+        free(j->ro_tc_pages);
+        j->ro_tc_pages = NULL;
+        j->ro_tc_count = 0;
+    }
+}
+
+static void ro_tc_store(ntfs_journal_t *j, uint64_t target_off, const uint8_t *page_data) {
+    for (size_t i = 0; i < j->ro_tc_count; ++i) {
+        if (j->ro_tc_pages[i].target_off == target_off) {
+            memcpy(j->ro_tc_pages[i].data, page_data, j->log_page_size);
+            return;
+        }
+    }
+    ro_tail_page_t *np = (ro_tail_page_t *)realloc(
+        j->ro_tc_pages, (j->ro_tc_count + 1u) * sizeof(*np));
+    if (np == NULL) {
+        return;
+    }
+    uint8_t *cp = (uint8_t *)malloc(j->log_page_size);
+    if (cp == NULL) {
+        j->ro_tc_pages = np;
+        return;
+    }
+    memcpy(cp, page_data, j->log_page_size);
+    j->ro_tc_pages = np;
+    j->ro_tc_pages[j->ro_tc_count].target_off = target_off;
+    j->ro_tc_pages[j->ro_tc_count].data       = cp;
+    j->ro_tc_count++;
+}
+
 /* ==========================================================================
  * RSTR Page Validation & Parsing
  * ========================================================================== */
@@ -165,12 +228,14 @@ static ntfs_err_t logfile_pwrite(ntfs_volume_t *vol, const void *buf, size_t len
 typedef struct parsed_rstr {
     bool       valid;
     bool       is_chkd;
+    ntfs_lsn_t chkdsk_lsn;
     uint16_t   major_ver;
     uint16_t   minor_ver;
     uint32_t   sys_page_size;
     uint32_t   log_page_size;
     uint16_t   restart_off;
     uint16_t   client_arr_off;
+    uint16_t   rec_hdr_len;
     uint16_t   log_page_data_off;
     uint16_t   flags;
     uint32_t   seq_bits;
@@ -191,8 +256,9 @@ static void parse_rstr_page(uint8_t *page, size_t page_len, uint64_t lf_data_siz
     }
     uint32_t magic = ntfs_le32(page);
     if (magic == NTFS_LFS_MAGIC_CHKD) {
-        out->valid   = true;
-        out->is_chkd = true;
+        out->valid      = true;
+        out->is_chkd    = true;
+        out->chkdsk_lsn = ntfs_sle64(page + 0x08);
         return;
     }
     if (magic != NTFS_LFS_MAGIC_RSTR) {
@@ -211,13 +277,25 @@ static void parse_rstr_page(uint8_t *page, size_t page_len, uint64_t lf_data_siz
     if (!NTFS_IS_POW2(log_pg) || log_pg < 512u || log_pg > 65536u) {
         return;
     }
-    if (!((major == 1u && minor == 1u) || (major == 2u && minor == 0u))) {
+    if (!((major == 1u && (minor == 0u || minor == 1u)) || (major == 2u && minor == 0u))) {
         return;
     }
     uint16_t usa_off = ntfs_le16(page + 0x04);
     uint16_t usa_cnt = ntfs_le16(page + 0x06);
     if (ntfs_usa_unfixup(page, sys_pg, 0x1Eu, NULL) != NTFS_OK) {
-        return;
+        /* Fallback matching Windows/ntfs-3g/ntfs3: accept if sector-0 USN matches and RA fits in sector 0 */
+        bool sec0_ok = (usa_off >= 0x1Eu && usa_cnt >= 2u &&
+                        (size_t)usa_off + 4u <= 510u &&
+                        memcmp(page + 510u, page + usa_off, 2u) == 0 &&
+                        rest_off >= 0x20u && (size_t)rest_off + 0x18u <= 510u);
+        if (!sec0_ok) {
+            return;
+        }
+        uint16_t pre_ra_len = ntfs_le16(page + rest_off + 0x14);
+        if ((size_t)rest_off + (size_t)pre_ra_len > 510u) {
+            return;
+        }
+        memcpy(page + 510u, page + usa_off + 2u, 2u);
     }
     if (rest_off < 0x20u || (rest_off & 7u) != 0 ||
         (size_t)usa_off + (size_t)usa_cnt * 2u > (size_t)rest_off ||
@@ -234,6 +312,7 @@ static void parse_rstr_page(uint8_t *page, size_t page_len, uint64_t lf_data_siz
     uint16_t   ra_len     = ntfs_le16(ra + 0x14);
     uint16_t   cli_off    = ntfs_le16(ra + 0x16);
     int64_t    fsize      = ntfs_sle64(ra + 0x18);
+    uint16_t   rec_hlen   = ntfs_le16(ra + 0x24);
     uint16_t   data_off   = ntfs_le16(ra + 0x26);
     uint32_t   open_cnt   = ntfs_le32(ra + 0x28);
 
@@ -241,7 +320,8 @@ static void parse_rstr_page(uint8_t *page, size_t page_len, uint64_t lf_data_siz
         (size_t)rest_off + (size_t)cli_off + NTFS_LFS_CLIENT_REC_LEN > sys_pg) {
         return;
     }
-    if (fsize < (int64_t)(8u * log_pg) || (uint64_t)fsize > lf_data_size) {
+    uint64_t min_fsize = ((major >= 2u) ? 0x24ULL : 6ULL) * (uint64_t)log_pg;
+    if (fsize < (int64_t)min_fsize || (uint64_t)fsize > lf_data_size) {
         return;
     }
     if (data_off < 0x30u || data_off >= log_pg || (data_off & 7u) != 0) {
@@ -255,6 +335,9 @@ static void parse_rstr_page(uint8_t *page, size_t page_len, uint64_t lf_data_siz
     out->log_page_size     = log_pg;
     out->restart_off       = rest_off;
     out->client_arr_off    = cli_off;
+    out->rec_hdr_len       = (rec_hlen >= NTFS_LFS_REC_HDR_LEN && rec_hlen <= 256u)
+                                 ? rec_hlen
+                                 : (uint16_t)NTFS_LFS_REC_HDR_LEN;
     out->log_page_data_off = data_off;
     out->flags             = flags;
     out->seq_bits          = (seq_bits > 3u && seq_bits < 64u)
@@ -300,8 +383,14 @@ static void read_log_rec_free(read_log_rec_t *r) {
     r->payload = NULL;
 }
 
-static ntfs_err_t read_rcrd_page(const ntfs_journal_t *j, uint64_t page_off, uint8_t *page_buf) {
-    ntfs_err_t err = logfile_pread(j->vol, page_buf, j->log_page_size, page_off);
+static ntfs_err_t read_rcrd_page(ntfs_journal_t *j, uint64_t page_off, uint8_t *page_buf) {
+    for (size_t i = 0; i < j->ro_tc_count; ++i) {
+        if (j->ro_tc_pages[i].target_off == page_off) {
+            memcpy(page_buf, j->ro_tc_pages[i].data, j->log_page_size);
+            return NTFS_OK;
+        }
+    }
+    ntfs_err_t err = logfile_pread_j(j, page_buf, j->log_page_size, page_off);
     if (err != NTFS_OK) {
         return err;
     }
@@ -311,22 +400,25 @@ static ntfs_err_t read_rcrd_page(const ntfs_journal_t *j, uint64_t page_off, uin
     return ntfs_usa_unfixup(page_buf, j->log_page_size, 0x28u, NULL);
 }
 
-static ntfs_err_t read_log_record_at(const ntfs_journal_t *j, ntfs_lsn_t lsn,
+static ntfs_err_t read_log_record_at(ntfs_journal_t *j, ntfs_lsn_t lsn,
                                      read_log_rec_t *out) {
     memset(out, 0, sizeof(*out));
     if (lsn <= 0) {
         return NTFS_ERR_INVAL;
     }
+    uint16_t rec_hdr_len = (j->record_header_length >= NTFS_LFS_REC_HDR_LEN)
+        ? j->record_header_length
+        : (uint16_t)NTFS_LFS_REC_HDR_LEN;
     uint64_t seq = lsn_to_seq(j, lsn);
     uint64_t off = lsn_to_off(j, lsn);
-    uint64_t ring_start = (uint64_t)4u * j->log_page_size;
-    if (off < ring_start || off >= j->file_size || (off & 7u) != 0) {
+    uint64_t rstart = ring_start_off(j);
+    if (off < rstart || off >= j->file_size || (off & 7u) != 0) {
         return NTFS_ERR_JOURNAL;
     }
 
     uint64_t page_off = off & ~((uint64_t)j->log_page_size - 1u);
     uint32_t in_page  = (uint32_t)(off - page_off);
-    if (in_page < j->log_page_data_offset || in_page + NTFS_LFS_REC_HDR_LEN > j->log_page_size) {
+    if (in_page < j->log_page_data_offset || in_page + rec_hdr_len > j->log_page_size) {
         return NTFS_ERR_JOURNAL;
     }
 
@@ -370,7 +462,7 @@ static ntfs_err_t read_log_record_at(const ntfs_journal_t *j, ntfs_lsn_t lsn,
         }
     }
 
-    uint32_t pos = in_page + NTFS_LFS_REC_HDR_LEN;
+    uint32_t pos = in_page + rec_hdr_len;
     uint32_t copied = 0;
     uint64_t cur_page_off = page_off;
     uint64_t cur_seq = seq;
@@ -394,13 +486,11 @@ static ntfs_err_t read_log_record_at(const ntfs_journal_t *j, ntfs_lsn_t lsn,
         pos    += take;
     }
 
-    /* Compute next_lsn (8-byte aligned), honoring page next_record_offset for early-flushed pages */
-    uint16_t page_next_off = ntfs_le16(page + 0x18);
-    uint32_t next_in_page  = (uint32_t)NTFS_ALIGN8(pos);
-    if (next_in_page + NTFS_LFS_REC_HDR_LEN > j->log_page_size ||
-        (page_next_off >= j->log_page_data_offset &&
-         page_next_off <= j->log_page_size &&
-         next_in_page >= page_next_off)) {
+    /* Advance to next page ONLY if this_lsn == page_last_lsn or header won't fit */
+    ntfs_lsn_t page_last_lsn = ntfs_sle64(page + 0x08);
+    uint32_t next_in_page    = (uint32_t)NTFS_ALIGN8(pos);
+    if (this_lsn == page_last_lsn ||
+        next_in_page + rec_hdr_len > j->log_page_size) {
         cur_page_off = next_ring_page_off(j, cur_page_off, &cur_seq);
         next_in_page = j->log_page_data_offset;
     }
@@ -446,8 +536,9 @@ ntfs_err_t ntfs_journal_open(ntfs_volume_t *vol, ntfs_journal_t **out_j) {
     j->vol         = vol;
     j->next_txn_id = 1u;
 
-    uint8_t *pg0 = (uint8_t *)malloc(default_pg);
-    uint8_t *pg1 = (uint8_t *)malloc(default_pg);
+    uint32_t read_pg = default_pg;
+    uint8_t *pg0 = (uint8_t *)malloc(read_pg);
+    uint8_t *pg1 = (uint8_t *)malloc(read_pg);
     if (pg0 == NULL || pg1 == NULL) {
         free(pg0);
         free(pg1);
@@ -456,9 +547,28 @@ ntfs_err_t ntfs_journal_open(ntfs_volume_t *vol, ntfs_journal_t **out_j) {
         return NTFS_ERR_NOMEM;
     }
 
-    err = logfile_pread(vol, pg0, default_pg, 0);
+    err = logfile_pread(vol, pg0, read_pg, 0);
+    if (err == NTFS_OK && ntfs_le32(pg0) == NTFS_LFS_MAGIC_RSTR) {
+        uint32_t hdr_sys_pg = ntfs_le32(pg0 + 0x10);
+        if (NTFS_IS_POW2(hdr_sys_pg) && hdr_sys_pg > read_pg &&
+            hdr_sys_pg <= 65536u && lf_size >= 2ULL * (uint64_t)hdr_sys_pg) {
+            uint8_t *np0 = (uint8_t *)malloc(hdr_sys_pg);
+            uint8_t *np1 = (uint8_t *)malloc(hdr_sys_pg);
+            if (np0 != NULL && np1 != NULL) {
+                free(pg0);
+                free(pg1);
+                pg0 = np0;
+                pg1 = np1;
+                read_pg = hdr_sys_pg;
+                err = logfile_pread(vol, pg0, read_pg, 0);
+            } else {
+                free(np0);
+                free(np1);
+            }
+        }
+    }
     if (err == NTFS_OK) {
-        err = logfile_pread(vol, pg1, default_pg, default_pg);
+        err = logfile_pread(vol, pg1, read_pg, read_pg);
     }
     if (err != NTFS_OK) {
         free(pg0);
@@ -468,21 +578,24 @@ ntfs_err_t ntfs_journal_open(ntfs_volume_t *vol, ntfs_journal_t **out_j) {
         return err;
     }
 
-    if (is_all_ff(pg0, default_pg) && is_all_ff(pg1, default_pg)) {
+    if (is_all_ff(pg0, read_pg) && is_all_ff(pg1, read_pg)) {
         j->is_virgin_ff         = true;
         j->is_clean             = true;
-        j->major_version        = (vol->boot.bytes_per_sector >= 4096u) ? 2u : 1u;
-        j->minor_version        = (uint16_t)((j->major_version == 2u) ? 0u : 1u);
+        bool can_v2             = (vol->boot.bytes_per_sector >= 4096u) &&
+                                  (lf_size >= 0x26ULL * (uint64_t)default_pg);
+        j->major_version        = (uint16_t)(can_v2 ? 2u : 1u);
+        j->minor_version        = (uint16_t)(can_v2 ? 0u : 1u);
         j->system_page_size     = default_pg;
         j->log_page_size        = default_pg;
         j->file_size            = (lf_size / default_pg) * default_pg;
         j->seq_number_bits      = calc_seq_number_bits(j->file_size);
-        j->restart_offset       = (j->major_version == 2u) ? 0x40u : 0x30u;
-        j->client_array_offset  = (j->major_version == 2u) ? 0x40u : 0x30u;
+        j->restart_offset       = 0x30u;
+        j->client_array_offset  = (j->major_version >= 2u) ? 0x40u : 0x30u;
+        j->record_header_length = NTFS_LFS_REC_HDR_LEN;
         j->log_page_data_offset = NTFS_LFS_PAGE_DATA_OFF;
         j->restart_flags        = NTFS_LFS_RESTART_VOLUME_CLEAN;
         j->cur_seq              = 1u;
-        j->tail_page_off        = (uint64_t)4u * j->log_page_size;
+        j->tail_page_off        = ring_start_off(j);
         j->next_rec_off         = j->log_page_data_offset;
         j->tail_copy_slot       = 2u;
         free(pg0);
@@ -492,8 +605,8 @@ ntfs_err_t ntfs_journal_open(ntfs_volume_t *vol, ntfs_journal_t **out_j) {
     }
 
     parsed_rstr_t r0, r1;
-    parse_rstr_page(pg0, default_pg, lf_size, &r0);
-    parse_rstr_page(pg1, default_pg, lf_size, &r1);
+    parse_rstr_page(pg0, read_pg, lf_size, &r0);
+    parse_rstr_page(pg1, read_pg, lf_size, &r1);
     free(pg0);
     free(pg1);
 
@@ -502,9 +615,11 @@ ntfs_err_t ntfs_journal_open(ntfs_volume_t *vol, ntfs_journal_t **out_j) {
         if (r0.is_chkd && r1.is_chkd) {
             sel = &r0;
         } else if (r0.is_chkd) {
-            sel = &r1;
+            sel = (r0.chkdsk_lsn == 0 || r0.chkdsk_lsn >= r1.current_lsn) ? &r0 : &r1;
+            j->rstr_ping_pong = (sel == &r0) ? 1u : 0u;
         } else if (r1.is_chkd) {
-            sel = &r0;
+            sel = (r1.chkdsk_lsn == 0 || r1.chkdsk_lsn >= r0.current_lsn) ? &r1 : &r0;
+            j->rstr_ping_pong = (sel == &r0) ? 1u : 0u;
         } else {
             bool r0_dirty = (r0.flags & NTFS_LFS_RESTART_VOLUME_CLEAN) == 0;
             bool r1_dirty = (r1.flags & NTFS_LFS_RESTART_VOLUME_CLEAN) == 0;
@@ -534,18 +649,21 @@ ntfs_err_t ntfs_journal_open(ntfs_volume_t *vol, ntfs_journal_t **out_j) {
     if (sel->is_chkd) {
         j->is_chkdsk_marked     = true;
         j->is_clean             = true;
-        j->major_version        = (vol->boot.bytes_per_sector >= 4096u) ? 2u : 1u;
-        j->minor_version        = (uint16_t)((j->major_version == 2u) ? 0u : 1u);
+        bool can_v2             = (vol->boot.bytes_per_sector >= 4096u) &&
+                                  (lf_size >= 0x26ULL * (uint64_t)default_pg);
+        j->major_version        = (uint16_t)(can_v2 ? 2u : 1u);
+        j->minor_version        = (uint16_t)(can_v2 ? 0u : 1u);
         j->system_page_size     = default_pg;
         j->log_page_size        = default_pg;
         j->file_size            = (lf_size / default_pg) * default_pg;
         j->seq_number_bits      = calc_seq_number_bits(j->file_size);
-        j->restart_offset       = (j->major_version == 2u) ? 0x40u : 0x30u;
-        j->client_array_offset  = (j->major_version == 2u) ? 0x40u : 0x30u;
+        j->restart_offset       = 0x30u;
+        j->client_array_offset  = (j->major_version >= 2u) ? 0x40u : 0x30u;
+        j->record_header_length = NTFS_LFS_REC_HDR_LEN;
         j->log_page_data_offset = NTFS_LFS_PAGE_DATA_OFF;
         j->restart_flags        = NTFS_LFS_RESTART_VOLUME_CLEAN;
         j->cur_seq              = 1u;
-        j->tail_page_off        = (uint64_t)4u * j->log_page_size;
+        j->tail_page_off        = ring_start_off(j);
         j->next_rec_off         = j->log_page_data_offset;
         j->tail_copy_slot       = 2u;
         *out_j = j;
@@ -560,6 +678,7 @@ ntfs_err_t ntfs_journal_open(ntfs_volume_t *vol, ntfs_journal_t **out_j) {
     j->seq_number_bits      = sel->seq_bits;
     j->restart_offset       = sel->restart_off;
     j->client_array_offset  = sel->client_arr_off;
+    j->record_header_length = sel->rec_hdr_len;
     j->log_page_data_offset = sel->log_page_data_off;
     j->restart_flags        = sel->flags;
     j->open_count           = sel->open_count;
@@ -588,7 +707,7 @@ ntfs_err_t ntfs_journal_open(ntfs_volume_t *vol, ntfs_journal_t **out_j) {
         j->next_rec_off  = j->log_page_data_offset;
     } else {
         j->cur_seq       = 1u;
-        j->tail_page_off = (uint64_t)4u * j->log_page_size;
+        j->tail_page_off = ring_start_off(j);
         j->next_rec_off  = j->log_page_data_offset;
     }
 
@@ -600,6 +719,11 @@ void ntfs_journal_close(ntfs_journal_t *j) {
     if (j == NULL) {
         return;
     }
+    if (j->lf_cached) {
+        ntfs_attr_close(&j->lf_attr);
+        j->lf_cached = false;
+    }
+    ro_tc_clear(j);
     free(j->tail_page);
     pthread_mutex_destroy(&j->lock);
     free(j);
@@ -643,6 +767,15 @@ typedef struct tt_entry {
     ntfs_lsn_t undo_next_lsn;
 } tt_entry_t;
 
+typedef struct oat_entry {
+    uint16_t      target_attr;
+    ntfs_mft_no_t mft_no;
+    uint32_t      attr_type;
+    bool          is_named;
+    uint8_t       name_chars;
+    uint8_t       name_u16[512];
+} oat_entry_t;
+
 typedef struct aries_ctx {
     dpt_entry_t *dpt;
     size_t       dpt_count;
@@ -651,12 +784,64 @@ typedef struct aries_ctx {
     tt_entry_t  *tt;
     size_t       tt_count;
     size_t       tt_cap;
+
+    oat_entry_t *oat;
+    size_t       oat_count;
+    size_t       oat_cap;
 } aries_ctx_t;
+
+static void oat_add(aries_ctx_t *ctx, uint16_t target_attr,
+                    ntfs_mft_no_t mft_no, uint32_t attr_type,
+                    bool is_named, const uint8_t *name_u16, uint8_t name_chars) {
+    for (size_t i = 0; i < ctx->oat_count; ++i) {
+        if (ctx->oat[i].target_attr == target_attr) {
+            ctx->oat[i].mft_no     = mft_no;
+            ctx->oat[i].attr_type  = attr_type;
+            ctx->oat[i].is_named   = is_named;
+            ctx->oat[i].name_chars = name_chars;
+            if (name_chars > 0 && name_u16 != NULL) {
+                memcpy(ctx->oat[i].name_u16, name_u16, (size_t)name_chars * 2u);
+            }
+            return;
+        }
+    }
+    if (ctx->oat_count == ctx->oat_cap) {
+        size_t nc = (ctx->oat_cap == 0) ? 16u : ctx->oat_cap * 2u;
+        oat_entry_t *np = (oat_entry_t *)realloc(ctx->oat, nc * sizeof(*np));
+        if (np == NULL) {
+            return;
+        }
+        ctx->oat     = np;
+        ctx->oat_cap = nc;
+    }
+    oat_entry_t *e = &ctx->oat[ctx->oat_count++];
+    memset(e, 0, sizeof(*e));
+    e->target_attr = target_attr;
+    e->mft_no      = mft_no;
+    e->attr_type   = attr_type;
+    e->is_named    = is_named;
+    e->name_chars  = name_chars;
+    if (name_chars > 0 && name_u16 != NULL) {
+        memcpy(e->name_u16, name_u16, (size_t)name_chars * 2u);
+    }
+}
+
+static const oat_entry_t *oat_find(const aries_ctx_t *ctx, uint16_t target_attr) {
+    for (size_t i = 0; i < ctx->oat_count; ++i) {
+        if (ctx->oat[i].target_attr == target_attr) {
+            return &ctx->oat[i];
+        }
+    }
+    return NULL;
+}
 
 static dpt_entry_t *dpt_find(aries_ctx_t *ctx, uint16_t attr, ntfs_vcn_t vcn) {
     for (size_t i = 0; i < ctx->dpt_count; ++i) {
-        if (ctx->dpt[i].target_attr == attr && ctx->dpt[i].vcn == vcn) {
-            return &ctx->dpt[i];
+        if (ctx->dpt[i].target_attr == attr) {
+            ntfs_vcn_t span = (ctx->dpt[i].lcn_count > 0) ? (ntfs_vcn_t)ctx->dpt[i].lcn_count : 1;
+            if (vcn >= ctx->dpt[i].vcn && vcn < ctx->dpt[i].vcn + span) {
+                return &ctx->dpt[i];
+            }
         }
     }
     return NULL;
@@ -754,7 +939,14 @@ static void tt_remove(aries_ctx_t *ctx, uint32_t txn_id) {
     }
 }
 
+typedef struct tc_cand {
+    uint64_t   target_off;
+    ntfs_lsn_t last_lsn;
+    uint8_t   *page;
+} tc_cand_t;
+
 static void reconcile_tail_copy_pages(ntfs_journal_t *j) {
+    ro_tc_clear(j);
     if ((j->restart_flags & NTFS_LFS_RESTART_SINGLE_PAGE_IO) != 0) {
         return;
     }
@@ -766,9 +958,18 @@ static void reconcile_tail_copy_pages(ntfs_journal_t *j) {
         return;
     }
 
-    uint64_t ring_start = (uint64_t)4u * j->log_page_size;
-    for (uint64_t slot = 2u; slot <= 3u; ++slot) {
-        if (logfile_pread(j->vol, tc, j->log_page_size, slot * j->log_page_size) != NTFS_OK) {
+    uint64_t rstart = ring_start_off(j);
+    uint64_t max_slot = (j->major_version >= 2u) ? 33u : 3u;
+    uint64_t total_pages = j->file_size / j->log_page_size;
+    if (max_slot >= total_pages) {
+        max_slot = (total_pages > 2u) ? (total_pages - 1u) : 1u;
+    }
+
+    tc_cand_t cands[32];
+    size_t cand_count = 0;
+
+    for (uint64_t slot = 2u; slot <= max_slot && cand_count < 32u; ++slot) {
+        if (logfile_pread_j(j, tc, j->log_page_size, slot * j->log_page_size) != NTFS_OK) {
             continue;
         }
         if (ntfs_le32(tc) != NTFS_LFS_MAGIC_RCRD) {
@@ -777,35 +978,78 @@ static void reconcile_tail_copy_pages(ntfs_journal_t *j) {
         if (ntfs_usa_unfixup(tc, j->log_page_size, 0x28u, NULL) != NTFS_OK) {
             continue;
         }
-        uint64_t target_off = ntfs_le64(tc + 0x08);
-        ntfs_lsn_t tc_lsn   = ntfs_sle64(tc + 0x20);
-        if (target_off < ring_start || target_off >= j->file_size ||
+
+        uint64_t target_off = 0;
+        ntfs_lsn_t tc_lsn = 0;
+        if (j->major_version >= 2u) {
+            target_off = (uint64_t)ntfs_le32(tc + 0x3Cu);
+            tc_lsn     = ntfs_sle64(tc + 0x08u);
+        } else {
+            target_off = ntfs_le64(tc + 0x08u);
+            tc_lsn     = ntfs_sle64(tc + 0x20u);
+        }
+
+        if (target_off < rstart || target_off >= j->file_size ||
             (target_off & (j->log_page_size - 1u)) != 0 || tc_lsn <= 0) {
             continue;
         }
         uint64_t lsn_off = lsn_to_off(j, tc_lsn);
-        if (lsn_off < ring_start || lsn_off >= j->file_size) {
+        if (lsn_off < rstart || lsn_off >= j->file_size) {
             continue;
         }
 
         bool use_tc = false;
-        if (logfile_pread(j->vol, rp, j->log_page_size, target_off) != NTFS_OK ||
+        if (logfile_pread_j(j, rp, j->log_page_size, target_off) != NTFS_OK ||
             ntfs_le32(rp) != NTFS_LFS_MAGIC_RCRD ||
             ntfs_usa_unfixup(rp, j->log_page_size, 0x28u, NULL) != NTFS_OK) {
             use_tc = true;
         } else {
-            ntfs_lsn_t rp_lsn = ntfs_sle64(rp + 0x20);
+            ntfs_lsn_t rp_lsn = (j->major_version >= 2u)
+                ? ntfs_sle64(rp + 0x08u)
+                : ntfs_sle64(rp + 0x20u);
             if (tc_lsn > rp_lsn) {
                 use_tc = true;
             }
         }
 
-        if (use_tc && !j->vol->opts.read_only) {
-            ntfs_put_sle64(tc + 0x08, tc_lsn);
-            if (ntfs_usa_fixup(tc, j->log_page_size, 0x28u) == NTFS_OK) {
-                (void)logfile_pwrite(j->vol, tc, j->log_page_size, target_off);
+        if (use_tc) {
+            uint8_t *copy = (uint8_t *)malloc(j->log_page_size);
+            if (copy != NULL) {
+                memcpy(copy, tc, j->log_page_size);
+                if (j->major_version >= 2u) {
+                    ntfs_put_le32(copy + 0x3Cu, 0u);
+                } else {
+                    ntfs_put_sle64(copy + 0x08u, tc_lsn);
+                }
+                cands[cand_count].target_off = target_off;
+                cands[cand_count].last_lsn   = tc_lsn;
+                cands[cand_count].page       = copy;
+                cand_count++;
             }
         }
+    }
+
+    /* Sort candidates ascending by last_lsn so newer pages overwrite older ones */
+    for (size_t i = 1u; i < cand_count; ++i) {
+        tc_cand_t key = cands[i];
+        size_t k = i;
+        while (k > 0 && cands[k - 1u].last_lsn > key.last_lsn) {
+            cands[k] = cands[k - 1u];
+            k--;
+        }
+        cands[k] = key;
+    }
+
+    for (size_t i = 0; i < cand_count; ++i) {
+        if (j->vol->opts.read_only) {
+            ro_tc_store(j, cands[i].target_off, cands[i].page);
+        } else {
+            if (ntfs_usa_fixup(cands[i].page, j->log_page_size, 0x28u) == NTFS_OK) {
+                (void)logfile_pwrite(j->vol, cands[i].page, j->log_page_size,
+                                     cands[i].target_off);
+            }
+        }
+        free(cands[i].page);
     }
 
     free(tc);
@@ -855,6 +1099,82 @@ static ntfs_err_t rw_lcns_block(ntfs_volume_t *vol, const ntfs_lcn_t *lcns,
     return NTFS_OK;
 }
 
+static bool is_skip_op(uint16_t op) {
+    return op == NTFS_LOG_NOOP ||
+           op == NTFS_LOG_COMPENSATION_RECORD ||
+           op == NTFS_LOG_DELETE_DIRTY_CLUSTERS ||
+           (op >= NTFS_LOG_HOTFIX && op <= NTFS_LOG_TXN_TABLE_DUMP);
+}
+
+static bool is_mft_op(uint16_t op) {
+    switch ((ntfs_log_op_t)op) {
+    case NTFS_LOG_INIT_FRS:
+    case NTFS_LOG_DEALLOC_FRS:
+    case NTFS_LOG_WRITE_END_OF_FRS:
+    case NTFS_LOG_CREATE_ATTR:
+    case NTFS_LOG_DELETE_ATTR:
+    case NTFS_LOG_UPDATE_RESIDENT_VALUE:
+    case NTFS_LOG_UPDATE_MAPPING_PAIRS:
+    case NTFS_LOG_SET_NEW_ATTR_SIZES:
+    case NTFS_LOG_ADD_INDEX_ENTRY_ROOT:
+    case NTFS_LOG_DELETE_INDEX_ENTRY_ROOT:
+    case NTFS_LOG_SET_INDEX_ENTRY_VCN_ROOT:
+    case NTFS_LOG_UPDATE_FILENAME_ROOT:
+    case NTFS_LOG_UPDATE_RECORD_DATA_ROOT:
+    case NTFS_LOG_UPDATE_REL_DATA_INDEX:
+    case NTFS_LOG_ZERO_END_OF_FRS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool is_indx_op(uint16_t op) {
+    switch ((ntfs_log_op_t)op) {
+    case NTFS_LOG_ADD_INDEX_ENTRY_ALLOC:
+    case NTFS_LOG_DELETE_INDEX_ENTRY_ALLOC:
+    case NTFS_LOG_WRITE_END_OF_INDEX_BUF:
+    case NTFS_LOG_SET_INDEX_ENTRY_VCN_ALLOC:
+    case NTFS_LOG_UPDATE_FILENAME_ALLOC:
+    case NTFS_LOG_UPDATE_RECORD_DATA_ALLOC:
+    case NTFS_LOG_UPDATE_REL_DATA_INDEX2:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Resize an attribute at attr_pos inside an FRS buffer by signed delta (8-byte aligned). */
+static bool frs_resize_attr_inplace(uint8_t *buf, uint32_t blk_bytes,
+                                    size_t attr_pos, int64_t delta) {
+    if (blk_bytes < 0x20u || attr_pos + 16u > blk_bytes) {
+        return false;
+    }
+    uint32_t used = ntfs_le32(buf + 0x18);
+    uint32_t alen = ntfs_le32(buf + attr_pos + 4u);
+    if (used > blk_bytes || alen < 16u || attr_pos + alen > used) {
+        return false;
+    }
+    int64_t new_alen_s = (int64_t)alen + delta;
+    int64_t new_used_s = (int64_t)used + delta;
+    if (new_alen_s < 16 || new_used_s < (int64_t)(attr_pos + 16u) ||
+        new_used_s > (int64_t)blk_bytes) {
+        return false;
+    }
+    size_t tail_src = attr_pos + alen;
+    size_t tail_dst = attr_pos + (size_t)new_alen_s;
+    size_t tail_len = (size_t)used - tail_src;
+    if (tail_len > 0) {
+        memmove(buf + tail_dst, buf + tail_src, tail_len);
+    }
+    if (delta < 0) {
+        memset(buf + (size_t)new_used_s, 0, (size_t)(-delta));
+    }
+    ntfs_put_le32(buf + attr_pos + 4u, (uint32_t)new_alen_s);
+    ntfs_put_le32(buf + 0x18, (uint32_t)new_used_s);
+    return true;
+}
+
 /* Apply a single NTFS redo or undo operation to its target on-disk block. */
 static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
                                     uint16_t op,
@@ -865,16 +1185,32 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
                                     ntfs_lsn_t record_lsn, bool check_idempotency,
                                     bool *out_applied) {
     *out_applied = false;
-    if (op == NTFS_LOG_NOOP || lcn_count == 0) {
+    if (is_skip_op(op) || lcn_count == 0) {
         return NTFS_OK;
     }
 
-    uint32_t clus_size = vol->boot.bytes_per_cluster;
-    uint32_t blk_bytes = (target_blk_size > 0)
-        ? (uint32_t)target_blk_size * 512u
-        : clus_size;
-    if (blk_bytes > clus_size * (uint32_t)lcn_count) {
-        blk_bytes = clus_size * (uint32_t)lcn_count;
+    uint32_t clus_size   = vol->boot.bytes_per_cluster;
+    uint32_t off_in_clus = (uint32_t)clus_blk_off * 512u;
+    uint64_t total_span  = (uint64_t)clus_size * (uint64_t)lcn_count;
+    if (off_in_clus >= total_span) {
+        return NTFS_ERR_JOURNAL;
+    }
+    uint64_t max_avail = total_span - off_in_clus;
+
+    bool mft_op  = is_mft_op(op);
+    bool indx_op = is_indx_op(op);
+    uint32_t blk_bytes = 0;
+    if (target_blk_size > 0) {
+        blk_bytes = (uint32_t)target_blk_size * 512u;
+    } else if (mft_op) {
+        blk_bytes = vol->boot.mft_record_size;
+    } else if (indx_op) {
+        blk_bytes = vol->boot.index_block_size;
+    } else {
+        blk_bytes = (max_avail > 65536u) ? 65536u : (uint32_t)max_avail;
+    }
+    if ((uint64_t)blk_bytes > max_avail) {
+        blk_bytes = (uint32_t)max_avail;
     }
     if (blk_bytes == 0 || blk_bytes > 65536u) {
         return NTFS_ERR_JOURNAL;
@@ -892,16 +1228,15 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
     }
 
     uint32_t magic = (blk_bytes >= 4u) ? ntfs_le32(buf) : 0u;
-    bool op_allows_usa = (op != NTFS_LOG_UPDATE_NONRESIDENT_VALUE) &&
-                         !((op == NTFS_LOG_SET_BITS_BITMAP || op == NTFS_LOG_CLEAR_BITS_BITMAP) &&
-                           record_off == 0u);
+    bool op_allows_usa = mft_op || indx_op;
     bool is_usa_page = op_allows_usa &&
                        (magic == NTFS_MFT_MAGIC_FILE || magic == NTFS_INDX_MAGIC);
     if (is_usa_page) {
         size_t min_hdr = (magic == NTFS_MFT_MAGIC_FILE) ? NTFS_MFT_HDR_MIN_SIZE : 0x28u;
         ntfs_err_t uerr = ntfs_usa_unfixup(buf, blk_bytes, min_hdr, NULL);
         if (uerr != NTFS_OK) {
-            if (op != NTFS_LOG_INIT_FRS) {
+            if (op != NTFS_LOG_INIT_FRS &&
+                !(op == NTFS_LOG_WRITE_END_OF_INDEX_BUF && record_off == 0u && attr_off == 0u)) {
                 free(buf);
                 return uerr;
             }
@@ -917,16 +1252,21 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
     bool modified = false;
     switch ((ntfs_log_op_t)op) {
     case NTFS_LOG_INIT_FRS:
-        if (data_len > 0 && data_len <= blk_bytes) {
-            memset(buf, 0, blk_bytes);
-            memcpy(buf, data, data_len);
-            is_usa_page = (ntfs_le32(buf) == NTFS_MFT_MAGIC_FILE);
+        if (data_len > 0 && (size_t)record_off + data_len <= blk_bytes) {
+            if (record_off == 0) {
+                memset(buf, 0, blk_bytes);
+            }
+            memcpy(buf + record_off, data, data_len);
+            is_usa_page = (blk_bytes >= 4u && ntfs_le32(buf) == NTFS_MFT_MAGIC_FILE);
             modified = true;
         }
         break;
 
     case NTFS_LOG_DEALLOC_FRS:
         if (blk_bytes >= 0x18u) {
+            uint16_t seq = ntfs_le16(buf + 0x10);
+            seq = (seq == 0xFFFFu) ? 1u : (uint16_t)(seq + 1u);
+            ntfs_put_le16(buf + 0x10, seq);
             uint16_t fl = ntfs_le16(buf + 0x16);
             fl &= (uint16_t)~NTFS_MFT_REC_IN_USE;
             ntfs_put_le16(buf + 0x16, fl);
@@ -946,16 +1286,118 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
 
     case NTFS_LOG_ZERO_END_OF_FRS:
         if (record_off < blk_bytes) {
-            memset(buf + record_off, 0, blk_bytes - record_off);
+            size_t zlen = (data_len > 0 && (size_t)record_off + data_len <= blk_bytes)
+                ? (size_t)data_len
+                : (size_t)(blk_bytes - record_off);
+            memset(buf + record_off, 0, zlen);
             modified = true;
         }
         break;
 
-    case NTFS_LOG_UPDATE_RESIDENT_VALUE:
-    case NTFS_LOG_UPDATE_MAPPING_PAIRS:
-    case NTFS_LOG_UPDATE_FILENAME_ROOT:
-    case NTFS_LOG_UPDATE_RECORD_DATA_ROOT:
-    case NTFS_LOG_SET_INDEX_ENTRY_VCN_ROOT: {
+    case NTFS_LOG_CREATE_ATTR:
+        if (data_len >= 16u && blk_bytes >= 0x20u) {
+            uint32_t used = ntfs_le32(buf + 0x18);
+            size_t ins_len = NTFS_ALIGN8((size_t)data_len);
+            if (used <= blk_bytes && record_off <= used && used + ins_len <= blk_bytes) {
+                size_t tail = (size_t)used - (size_t)record_off;
+                if (tail > 0) {
+                    memmove(buf + record_off + ins_len, buf + record_off, tail);
+                }
+                memset(buf + record_off, 0, ins_len);
+                memcpy(buf + record_off, data, data_len);
+                ntfs_put_le32(buf + 0x18, (uint32_t)(used + ins_len));
+                modified = true;
+            }
+        }
+        break;
+
+    case NTFS_LOG_DELETE_ATTR:
+        if (blk_bytes >= 0x20u && (size_t)record_off + 16u <= blk_bytes) {
+            uint32_t used = ntfs_le32(buf + 0x18);
+            uint32_t alen = ntfs_le32(buf + record_off + 4u);
+            if (used <= blk_bytes && alen >= 16u && (size_t)record_off + alen <= used) {
+                size_t tail = (size_t)used - ((size_t)record_off + alen);
+                if (tail > 0) {
+                    memmove(buf + record_off, buf + record_off + alen, tail);
+                }
+                memset(buf + used - alen, 0, alen);
+                ntfs_put_le32(buf + 0x18, used - alen);
+                modified = true;
+            }
+        }
+        break;
+
+    case NTFS_LOG_UPDATE_RESIDENT_VALUE: {
+        if (blk_bytes >= 0x20u && (size_t)record_off + 0x18u <= blk_bytes &&
+            buf[record_off + 8u] == 0u) {
+            uint32_t alen = ntfs_le32(buf + record_off + 4u);
+            uint32_t vlen = ntfs_le32(buf + record_off + 0x10);
+            uint16_t voff = ntfs_le16(buf + record_off + 0x14);
+            size_t new_end = (size_t)attr_off + (size_t)data_len;
+            if (alen >= 0x18u && (size_t)record_off + alen <= blk_bytes &&
+                voff >= 0x18u && (size_t)voff + (size_t)vlen <= alen) {
+                if (new_end > alen) {
+                    size_t new_alen = NTFS_ALIGN8(new_end);
+                    if (!frs_resize_attr_inplace(buf, blk_bytes, record_off,
+                                                 (int64_t)new_alen - (int64_t)alen)) {
+                        break;
+                    }
+                    alen = (uint32_t)new_alen;
+                }
+                if (data_len > 0 && (size_t)record_off + new_end <= blk_bytes) {
+                    memcpy(buf + record_off + attr_off, data, data_len);
+                }
+                if (attr_off >= voff) {
+                    uint32_t end_val = (uint32_t)(attr_off - voff) + (uint32_t)data_len;
+                    if (end_val > vlen || data_len == 0) {
+                        ntfs_put_le32(buf + record_off + 0x10, end_val);
+                    }
+                }
+                modified = true;
+            }
+        }
+        break;
+    }
+
+    case NTFS_LOG_UPDATE_MAPPING_PAIRS: {
+        if (blk_bytes >= 0x20u && (size_t)record_off + 0x40u <= blk_bytes &&
+            buf[record_off + 8u] != 0u) {
+            uint32_t alen = ntfs_le32(buf + record_off + 4u);
+            size_t new_end = (size_t)attr_off + (size_t)data_len;
+            if (alen >= 0x40u && (size_t)record_off + alen <= blk_bytes) {
+                if (new_end > alen) {
+                    size_t new_alen = NTFS_ALIGN8(new_end);
+                    if (!frs_resize_attr_inplace(buf, blk_bytes, record_off,
+                                                 (int64_t)new_alen - (int64_t)alen)) {
+                        break;
+                    }
+                    alen = (uint32_t)new_alen;
+                }
+                if (data_len > 0 && (size_t)record_off + new_end <= blk_bytes) {
+                    memcpy(buf + record_off + attr_off, data, data_len);
+                }
+                /* Recompute highest_vcn (+0x18) from updated mapping pairs */
+                uint16_t mp_off = ntfs_le16(buf + record_off + 0x20);
+                if (mp_off >= 0x40u && mp_off < alen) {
+                    ntfs_vcn_t lvcn = ntfs_sle64(buf + record_off + 0x10);
+                    ntfs_runlist_t rl;
+                    ntfs_runlist_init(&rl);
+                    if (ntfs_runlist_decode(buf + record_off + mp_off, alen - mp_off,
+                                            lvcn, vol->boot.total_clusters, &rl) == NTFS_OK) {
+                        ntfs_vcn_t hvcn = (rl.count > 0)
+                            ? (rl.runs[rl.count - 1u].vcn + (ntfs_vcn_t)rl.runs[rl.count - 1u].len - 1)
+                            : (lvcn - 1);
+                        ntfs_put_sle64(buf + record_off + 0x18, hvcn);
+                    }
+                    ntfs_runlist_free(&rl);
+                }
+                modified = true;
+            }
+        }
+        break;
+    }
+
+    case NTFS_LOG_UPDATE_NONRESIDENT_VALUE: {
         size_t off = (size_t)record_off + (size_t)attr_off;
         if (data_len > 0 && off + data_len <= blk_bytes) {
             memcpy(buf + off, data, data_len);
@@ -964,8 +1406,187 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
         break;
     }
 
-    case NTFS_LOG_UPDATE_NONRESIDENT_VALUE: {
-        size_t off = (size_t)attr_off;
+    case NTFS_LOG_SET_NEW_ATTR_SIZES:
+        /* Windows NEW_ATTRIBUTE_SIZES order: {alloc(+0x00), valid(+0x08), data(+0x10), total(+0x18)}
+         * On-disk non-res header order:      {alloc(+0x28), data(+0x30), valid(+0x38), total(+0x40)} */
+        if (data_len >= 24u && (size_t)record_off + 0x40u <= blk_bytes) {
+            uint64_t alloc_sz = ntfs_le64(data + 0x00);
+            uint64_t valid_sz = ntfs_le64(data + 0x08);
+            uint64_t data_sz  = ntfs_le64(data + 0x10);
+            ntfs_put_le64(buf + record_off + 0x28u, alloc_sz);
+            ntfs_put_le64(buf + record_off + 0x30u, data_sz);
+            ntfs_put_le64(buf + record_off + 0x38u, valid_sz);
+            if (data_len >= 32u && (size_t)record_off + 0x48u <= blk_bytes) {
+                uint16_t aflags = ntfs_le16(buf + record_off + 0x0Cu);
+                if ((aflags & (NTFS_ATTR_FLAG_COMPRESSED | NTFS_ATTR_FLAG_SPARSE)) != 0) {
+                    ntfs_put_le64(buf + record_off + 0x40u, ntfs_le64(data + 0x18));
+                }
+            }
+            modified = true;
+        }
+        break;
+
+    case NTFS_LOG_ADD_INDEX_ENTRY_ROOT:
+        if (data_len >= 16u && blk_bytes >= 0x20u && (size_t)record_off + 0x18u <= blk_bytes &&
+            buf[record_off + 8u] == 0u) {
+            uint32_t alen = ntfs_le32(buf + record_off + 4u);
+            uint32_t vlen = ntfs_le32(buf + record_off + 0x10);
+            uint16_t voff = ntfs_le16(buf + record_off + 0x14);
+            size_t ins_end = (size_t)voff + (size_t)vlen;
+            if (alen >= 0x18u && (size_t)record_off + alen <= blk_bytes &&
+                voff >= 0x18u && (size_t)voff + 0x1Cu <= alen && ins_end <= alen &&
+                attr_off >= voff + 0x20u && (size_t)attr_off <= ins_end) {
+                size_t new_vlen = (size_t)vlen + (size_t)data_len;
+                size_t new_alen = NTFS_ALIGN8((size_t)voff + new_vlen);
+                if (new_alen != alen) {
+                    if (!frs_resize_attr_inplace(buf, blk_bytes, record_off,
+                                                 (int64_t)new_alen - (int64_t)alen)) {
+                        break;
+                    }
+                }
+                size_t tail = ins_end - (size_t)attr_off;
+                if (tail > 0) {
+                    memmove(buf + record_off + attr_off + data_len,
+                            buf + record_off + attr_off, tail);
+                }
+                memcpy(buf + record_off + attr_off, data, data_len);
+                ntfs_put_le32(buf + record_off + 0x10, (uint32_t)new_vlen);
+                /* Update INDEX_HEADER at attr + voff + 0x10 */
+                size_t ih = (size_t)record_off + (size_t)voff + 0x10u;
+                ntfs_put_le32(buf + ih + 0x04u, ntfs_le32(buf + ih + 0x04u) + data_len);
+                ntfs_put_le32(buf + ih + 0x08u, ntfs_le32(buf + ih + 0x08u) + data_len);
+                modified = true;
+            }
+        }
+        break;
+
+    case NTFS_LOG_DELETE_INDEX_ENTRY_ROOT:
+        if (blk_bytes >= 0x20u && (size_t)record_off + 0x18u <= blk_bytes &&
+            buf[record_off + 8u] == 0u) {
+            uint32_t alen = ntfs_le32(buf + record_off + 4u);
+            uint32_t vlen = ntfs_le32(buf + record_off + 0x10);
+            uint16_t voff = ntfs_le16(buf + record_off + 0x14);
+            size_t cur_end = (size_t)voff + (size_t)vlen;
+            if (alen >= 0x18u && (size_t)record_off + alen <= blk_bytes &&
+                voff >= 0x18u && (size_t)voff + 0x1Cu <= alen && cur_end <= alen &&
+                attr_off >= voff + 0x20u && (size_t)attr_off + 16u <= cur_end) {
+                uint16_t elen = ntfs_le16(buf + record_off + attr_off + 8u);
+                if (elen >= 16u && (size_t)attr_off + elen <= cur_end) {
+                    size_t tail = cur_end - ((size_t)attr_off + elen);
+                    if (tail > 0) {
+                        memmove(buf + record_off + attr_off,
+                                buf + record_off + attr_off + elen, tail);
+                    }
+                    size_t new_vlen = (size_t)vlen - elen;
+                    ntfs_put_le32(buf + record_off + 0x10, (uint32_t)new_vlen);
+                    size_t ih = (size_t)record_off + (size_t)voff + 0x10u;
+                    uint32_t ih_used  = ntfs_le32(buf + ih + 0x04u);
+                    uint32_t ih_alloc = ntfs_le32(buf + ih + 0x08u);
+                    ntfs_put_le32(buf + ih + 0x04u, (ih_used >= elen) ? (ih_used - elen) : 0u);
+                    ntfs_put_le32(buf + ih + 0x08u, (ih_alloc >= elen) ? (ih_alloc - elen) : 0u);
+                    size_t new_alen = NTFS_ALIGN8((size_t)voff + new_vlen);
+                    if (new_alen < alen) {
+                        (void)frs_resize_attr_inplace(buf, blk_bytes, record_off,
+                                                      (int64_t)new_alen - (int64_t)alen);
+                    }
+                    modified = true;
+                }
+            }
+        }
+        break;
+
+    case NTFS_LOG_ADD_INDEX_ENTRY_ALLOC:
+        if (data_len >= 16u && (size_t)record_off + 0x28u <= blk_bytes) {
+            uint8_t *ib = buf + record_off;
+            size_t ib_max = blk_bytes - record_off;
+            uint32_t used = ntfs_le32(ib + 0x18u + 0x04u);
+            size_t end_off = 0x18u + (size_t)used;
+            if (attr_off >= 0x28u && (size_t)attr_off <= end_off && end_off + data_len <= ib_max) {
+                size_t tail = end_off - (size_t)attr_off;
+                if (tail > 0) {
+                    memmove(ib + attr_off + data_len, ib + attr_off, tail);
+                }
+                memcpy(ib + attr_off, data, data_len);
+                ntfs_put_le32(ib + 0x18u + 0x04u, used + data_len);
+                modified = true;
+            }
+        }
+        break;
+
+    case NTFS_LOG_DELETE_INDEX_ENTRY_ALLOC:
+        if ((size_t)record_off + 0x28u <= blk_bytes) {
+            uint8_t *ib = buf + record_off;
+            size_t ib_max = blk_bytes - record_off;
+            uint32_t used = ntfs_le32(ib + 0x18u + 0x04u);
+            size_t end_off = 0x18u + (size_t)used;
+            if (end_off <= ib_max && attr_off >= 0x28u && (size_t)attr_off + 16u <= end_off) {
+                uint16_t elen = ntfs_le16(ib + attr_off + 8u);
+                if (elen >= 16u && (size_t)attr_off + elen <= end_off) {
+                    size_t tail = end_off - ((size_t)attr_off + elen);
+                    if (tail > 0) {
+                        memmove(ib + attr_off, ib + attr_off + elen, tail);
+                    }
+                    ntfs_put_le32(ib + 0x18u + 0x04u, (used >= elen) ? (used - elen) : 0u);
+                    modified = true;
+                }
+            }
+        }
+        break;
+
+    case NTFS_LOG_WRITE_END_OF_INDEX_BUF:
+        if (data_len > 0 && (size_t)record_off + (size_t)attr_off + data_len <= blk_bytes) {
+            uint8_t *ib = buf + record_off;
+            memcpy(ib + attr_off, data, data_len);
+            if (record_off == 0u && attr_off == 0u) {
+                is_usa_page = (blk_bytes >= 4u && ntfs_le32(buf) == NTFS_INDX_MAGIC);
+            }
+            if (attr_off >= 0x18u && (size_t)record_off + 0x28u <= blk_bytes) {
+                ntfs_put_le32(ib + 0x18u + 0x04u,
+                              (uint32_t)(attr_off - 0x18u) + (uint32_t)data_len);
+            }
+            modified = true;
+        }
+        break;
+
+    case NTFS_LOG_SET_INDEX_ENTRY_VCN_ROOT:
+    case NTFS_LOG_SET_INDEX_ENTRY_VCN_ALLOC: {
+        size_t eoff = (size_t)record_off + (size_t)attr_off;
+        if (data_len >= 8u && eoff + 16u <= blk_bytes) {
+            uint16_t elen = ntfs_le16(buf + eoff + 8u);
+            if (elen >= 24u && eoff + elen <= blk_bytes) {
+                memcpy(buf + eoff + elen - 8u, data, 8u);
+                modified = true;
+            }
+        }
+        break;
+    }
+
+    case NTFS_LOG_UPDATE_FILENAME_ROOT:
+    case NTFS_LOG_UPDATE_FILENAME_ALLOC: {
+        size_t eoff = (size_t)record_off + (size_t)attr_off;
+        if (data_len > 0 && eoff + 0x18u + data_len <= blk_bytes) {
+            memcpy(buf + eoff + 0x18u, data, data_len);
+            modified = true;
+        }
+        break;
+    }
+
+    case NTFS_LOG_UPDATE_RECORD_DATA_ROOT:
+    case NTFS_LOG_UPDATE_RECORD_DATA_ALLOC: {
+        size_t eoff = (size_t)record_off + (size_t)attr_off;
+        if (data_len > 0 && eoff + 16u <= blk_bytes) {
+            uint16_t doff = ntfs_le16(buf + eoff + 0x00u);
+            if (doff >= 16u && eoff + doff + data_len <= blk_bytes) {
+                memcpy(buf + eoff + doff, data, data_len);
+                modified = true;
+            }
+        }
+        break;
+    }
+
+    case NTFS_LOG_UPDATE_REL_DATA_INDEX:
+    case NTFS_LOG_UPDATE_REL_DATA_INDEX2: {
+        size_t off = (size_t)record_off + (size_t)attr_off;
         if (data_len > 0 && off + data_len <= blk_bytes) {
             memcpy(buf + off, data, data_len);
             modified = true;
@@ -973,17 +1594,10 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
         break;
     }
 
-    case NTFS_LOG_SET_NEW_ATTR_SIZES:
-        if (data_len >= 24u && (size_t)record_off + 0x40u <= blk_bytes) {
-            memcpy(buf + record_off + 0x28u, data, 24u);
-            modified = true;
-        }
-        break;
-
     case NTFS_LOG_SET_BITS_BITMAP:
     case NTFS_LOG_CLEAR_BITS_BITMAP:
         if (data_len >= 8u) {
-            size_t bm_off = (size_t)record_off + (size_t)attr_off;
+            size_t bm_off = (size_t)record_off;
             if (bm_off < blk_bytes) {
                 uint32_t start_bit = ntfs_le32(data + 0);
                 uint32_t bit_count = ntfs_le32(data + 4);
@@ -1006,24 +1620,6 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
             }
         }
         break;
-
-    case NTFS_LOG_WRITE_END_OF_INDEX_BUF:
-        if (data_len > 0 && (size_t)record_off + data_len <= blk_bytes) {
-            memcpy(buf + record_off, data, data_len);
-            modified = true;
-        }
-        break;
-
-    case NTFS_LOG_UPDATE_FILENAME_ALLOC:
-    case NTFS_LOG_UPDATE_RECORD_DATA_ALLOC:
-    case NTFS_LOG_SET_INDEX_ENTRY_VCN_ALLOC: {
-        size_t off = (size_t)record_off + (size_t)attr_off;
-        if (data_len > 0 && off + data_len <= blk_bytes) {
-            memcpy(buf + off, data, data_len);
-            modified = true;
-        }
-        break;
-    }
 
     default:
         /* Refuse to silently skip unimplemented mutating opcodes */
@@ -1055,7 +1651,42 @@ static ntfs_err_t apply_ntfs_log_op(ntfs_volume_t *vol,
     return NTFS_OK;
 }
 
-static void parse_dpt_dump(aries_ctx_t *ctx, const uint8_t *buf, size_t len) {
+static void parse_oat_dump(aries_ctx_t *ctx, const uint8_t *buf, size_t len,
+                           uint16_t ntfs_restart_major_ver) {
+    if (len < 0x18u) {
+        return;
+    }
+    uint16_t entry_size  = ntfs_le16(buf + 0x00);
+    uint16_t num_entries = ntfs_le16(buf + 0x02);
+    if (entry_size < 0x24u) {
+        return;
+    }
+    /* major_ver >= 1 (Vista/7/8/10/11, 0x28B): attr_type@0x08, is_attr_name@0x0D, mft_ref@0x10
+     * major_ver == 0 (XP/2K, 0x2CB):           mft_ref@0x08, is_attr_name@0x19, attr_type@0x1C */
+    for (uint16_t i = 0; i < num_entries; ++i) {
+        size_t off = 0x18u + (size_t)i * entry_size;
+        if (off + entry_size > len) {
+            break;
+        }
+        const uint8_t *e = buf + off;
+        if (ntfs_le32(e + 0x00) != NTFS_RESTART_ENTRY_ALLOC) {
+            continue;
+        }
+        uint32_t atype = (ntfs_restart_major_ver >= 1u)
+            ? ntfs_le32(e + 0x08u)
+            : ntfs_le32(e + 0x1Cu);
+        ntfs_mft_ref_t mref = (ntfs_restart_major_ver >= 1u)
+            ? ntfs_le64(e + 0x10u)
+            : ntfs_le64(e + 0x08u);
+        bool is_named = (ntfs_restart_major_ver >= 1u)
+            ? (e[0x0Du] != 0u)
+            : (e[0x19u] != 0u);
+        oat_add(ctx, (uint16_t)off, NTFS_MFT_NO(mref), atype, is_named, NULL, 0u);
+    }
+}
+
+static void parse_dpt_dump(aries_ctx_t *ctx, const uint8_t *buf, size_t len,
+                           uint16_t ntfs_restart_major_ver) {
     if (len < 0x18u) {
         return;
     }
@@ -1064,9 +1695,9 @@ static void parse_dpt_dump(aries_ctx_t *ctx, const uint8_t *buf, size_t len) {
     if (entry_size < 0x28u) {
         return;
     }
-    /* LFS 1.1 (0x28): vcn@0x10, oldest_lsn@0x18, lcns@0x20.
-     * LFS 2.0 (>=0x30): vcn@0x18, oldest_lsn@0x20, lcns@0x28. */
-    size_t vcn_off  = (entry_size >= 0x30u) ? 0x18u : 0x10u;
+    /* major_ver >= 1 (Vista/7/8/10/11): vcn@0x10, oldest_lsn@0x18, lcns@0x20 regardless of entry_size.
+     * major_ver == 0 (XP/2K):           vcn@0x14, oldest_lsn@0x1C, lcns@0x24. */
+    size_t vcn_off  = (ntfs_restart_major_ver == 0u) ? 0x14u : 0x10u;
     size_t lsn_off  = vcn_off + 8u;
     size_t lcns_off = lsn_off + 8u;
 
@@ -1150,39 +1781,87 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
 
     pthread_mutex_lock(&j->lock);
 
-    /* Step 0: Reconcile Tail Copy Pages 2 & 3 */
+    /* Cache $LogFile attribute handle for fast reads during recovery */
+    if (!j->lf_cached &&
+        ntfs_attr_open(j->vol, NTFS_MFT_LOGFILE, NTFS_AT_DATA, NULL, 0, &j->lf_attr) == NTFS_OK) {
+        j->lf_cached = true;
+    }
+
+    /* Step 0: Reconcile Tail Copy / Fast Copy Pages */
     reconcile_tail_copy_pages(j);
 
     /* Read NTFS_RESTART_AREA at client_restart_lsn */
     read_log_rec_t restart_rec;
     ntfs_err_t err = read_log_record_at(j, j->client_restart_lsn, &restart_rec);
     if (err != NTFS_OK) {
+        if (j->lf_cached) {
+            ntfs_attr_close(&j->lf_attr);
+            j->lf_cached = false;
+        }
+        ro_tc_clear(j);
         pthread_mutex_unlock(&j->lock);
         return err;
     }
-    if (restart_rec.record_type != NTFS_LFS_CLIENT_RESTART || restart_rec.data_len < 0x40u) {
+    if (restart_rec.record_type != NTFS_LFS_CLIENT_RESTART) {
         read_log_rec_free(&restart_rec);
+        if (j->lf_cached) {
+            ntfs_attr_close(&j->lf_attr);
+            j->lf_cached = false;
+        }
+        ro_tc_clear(j);
         pthread_mutex_unlock(&j->lock);
         return NTFS_ERR_JOURNAL;
     }
-
-    ntfs_lsn_t start_of_ckpt = ntfs_sle64(restart_rec.payload + 0x08);
-    ntfs_lsn_t dpt_lsn       = ntfs_sle64(restart_rec.payload + 0x20);
-    ntfs_lsn_t tt_lsn        = ntfs_sle64(restart_rec.payload + 0x28);
-    read_log_rec_free(&restart_rec);
+    uint16_t   ntfs_major_ver = 0;
+    ntfs_lsn_t start_of_ckpt  = 0;
+    ntfs_lsn_t oat_lsn        = 0;
+    ntfs_lsn_t dpt_lsn        = 0;
+    ntfs_lsn_t tt_lsn         = 0;
+    if (restart_rec.data_len == 0) {
+        /* Empty ClientRestart (e.g. post-clean-unmount): fall through to Pass 1
+         * so any post-mount pre-checkpoint transactions after client_restart_lsn are replayed */
+        read_log_rec_free(&restart_rec);
+    } else if (restart_rec.data_len < 0x30u) {
+        read_log_rec_free(&restart_rec);
+        if (j->lf_cached) {
+            ntfs_attr_close(&j->lf_attr);
+            j->lf_cached = false;
+        }
+        ro_tc_clear(j);
+        pthread_mutex_unlock(&j->lock);
+        return NTFS_ERR_JOURNAL;
+    } else {
+        ntfs_major_ver = ntfs_le16(restart_rec.payload + 0x00);
+        start_of_ckpt  = ntfs_sle64(restart_rec.payload + 0x08);
+        oat_lsn        = ntfs_sle64(restart_rec.payload + 0x10);
+        dpt_lsn        = ntfs_sle64(restart_rec.payload + 0x20);
+        tt_lsn         = ntfs_sle64(restart_rec.payload + 0x28);
+        read_log_rec_free(&restart_rec);
+    }
 
     aries_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
 
-    /* Load checkpoint DPT & TT if present */
+    /* Load checkpoint OAT, DPT & TT if present (use r.data_len - roff for >64 KiB dumps) */
+    if (oat_lsn > 0) {
+        read_log_rec_t r;
+        if (read_log_record_at(j, oat_lsn, &r) == NTFS_OK) {
+            if (r.data_len > NTFS_LOG_REC_HDR_FIXED_LEN) {
+                uint16_t roff = ntfs_le16(r.payload + 0x04);
+                if (roff < r.data_len) {
+                    parse_oat_dump(&ctx, r.payload + roff, (size_t)r.data_len - roff, ntfs_major_ver);
+                }
+            }
+            read_log_rec_free(&r);
+        }
+    }
     if (dpt_lsn > 0) {
         read_log_rec_t r;
         if (read_log_record_at(j, dpt_lsn, &r) == NTFS_OK) {
             if (r.data_len > NTFS_LOG_REC_HDR_FIXED_LEN) {
                 uint16_t roff = ntfs_le16(r.payload + 0x04);
-                uint16_t rlen = ntfs_le16(r.payload + 0x06);
-                if ((size_t)roff + rlen <= r.data_len) {
-                    parse_dpt_dump(&ctx, r.payload + roff, rlen);
+                if (roff < r.data_len) {
+                    parse_dpt_dump(&ctx, r.payload + roff, (size_t)r.data_len - roff, ntfs_major_ver);
                 }
             }
             read_log_rec_free(&r);
@@ -1193,9 +1872,8 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
         if (read_log_record_at(j, tt_lsn, &r) == NTFS_OK) {
             if (r.data_len > NTFS_LOG_REC_HDR_FIXED_LEN) {
                 uint16_t roff = ntfs_le16(r.payload + 0x04);
-                uint16_t rlen = ntfs_le16(r.payload + 0x06);
-                if ((size_t)roff + rlen <= r.data_len) {
-                    parse_tt_dump(&ctx, r.payload + roff, rlen);
+                if (roff < r.data_len) {
+                    parse_tt_dump(&ctx, r.payload + roff, (size_t)r.data_len - roff);
                 }
             }
             read_log_rec_free(&r);
@@ -1233,7 +1911,8 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
                 tt_entry_t *t = tt_get_or_add(&ctx, rec.txn_id, rec.this_lsn);
                 if (t != NULL) {
                     t->prev_lsn = rec.this_lsn;
-                    t->undo_next_lsn = (undo_op == NTFS_LOG_COMPENSATION_RECORD)
+                    t->undo_next_lsn = (undo_op == NTFS_LOG_COMPENSATION_RECORD ||
+                                        redo_op == NTFS_LOG_END_TOP_LEVEL_ACTION)
                         ? rec.undo_next_lsn
                         : rec.this_lsn;
                     if (redo_op == NTFS_LOG_PREPARE_TXN) {
@@ -1246,14 +1925,37 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
                 }
             }
 
-            if (redo_op == NTFS_LOG_DELETE_DIRTY_CLUSTERS &&
+            if (redo_op == NTFS_LOG_OPEN_NONRESIDENT_ATTR &&
+                (size_t)redo_off + 0x20u <= rec.data_len) {
+                const uint8_t *oe = rec.payload + redo_off;
+                uint32_t atype = (ntfs_major_ver >= 1u)
+                    ? ntfs_le32(oe + 0x08u)
+                    : ntfs_le32(oe + 0x1Cu);
+                ntfs_mft_ref_t mref = (ntfs_major_ver >= 1u)
+                    ? ntfs_le64(oe + 0x10u)
+                    : ntfs_le64(oe + 0x08u);
+                bool is_named = (ntfs_major_ver >= 1u)
+                    ? (oe[0x0Du] != 0u)
+                    : (oe[0x19u] != 0u);
+                uint16_t u_off = ntfs_le16(rec.payload + 0x08);
+                uint16_t u_len = ntfs_le16(rec.payload + 0x0A);
+                const uint8_t *aname = NULL;
+                uint8_t achars = 0;
+                if (u_len >= 2u && (u_len & 1u) == 0u && u_len <= 510u &&
+                    (size_t)u_off + u_len <= rec.data_len) {
+                    aname  = rec.payload + u_off;
+                    achars = (uint8_t)(u_len / 2u);
+                }
+                oat_add(&ctx, targ_attr, NTFS_MFT_NO(mref), atype,
+                        is_named, aname, achars);
+            } else if (redo_op == NTFS_LOG_DELETE_DIRTY_CLUSTERS &&
                 (size_t)redo_off + redo_len <= rec.data_len) {
                 for (size_t p = 0; p + 16u <= redo_len; p += 16u) {
                     ntfs_lcn_t dlcn = ntfs_sle64(rec.payload + redo_off + p);
                     int64_t    dcnt = ntfs_sle64(rec.payload + redo_off + p + 8u);
                     dpt_remove_lcn_range(&ctx, dlcn, dcnt);
                 }
-            } else if (lcn_cnt > 0 && redo_op != NTFS_LOG_NOOP &&
+            } else if (lcn_cnt > 0 && !is_skip_op(redo_op) &&
                        (size_t)NTFS_LOG_REC_HDR_FIXED_LEN + (size_t)lcn_cnt * 8u <= rec.data_len) {
                 ntfs_lcn_t lcns[8] = {0};
                 uint16_t n = (lcn_cnt > 8u) ? 8u : lcn_cnt;
@@ -1299,8 +2001,7 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
                 uint16_t blk_sz    = ntfs_le16(rec.payload + 0x16);
                 ntfs_vcn_t vcn     = ntfs_sle64(rec.payload + 0x18);
 
-                if (redo_op != NTFS_LOG_NOOP &&
-                    !(redo_op >= NTFS_LOG_END_TOP_LEVEL_ACTION && redo_op <= NTFS_LOG_TXN_TABLE_DUMP) &&
+                if (!is_skip_op(redo_op) &&
                     lcn_cnt > 0 &&
                     (size_t)NTFS_LOG_REC_HDR_FIXED_LEN + (size_t)lcn_cnt * 8u <= rec.data_len &&
                     (size_t)redo_off + redo_len <= rec.data_len) {
@@ -1320,6 +2021,12 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
                             read_log_rec_free(&rec);
                             free(ctx.dpt);
                             free(ctx.tt);
+                            free(ctx.oat);
+                            if (j->lf_cached) {
+                                ntfs_attr_close(&j->lf_attr);
+                                j->lf_cached = false;
+                            }
+                            ro_tc_clear(j);
                             pthread_mutex_unlock(&j->lock);
                             return err;
                         }
@@ -1360,47 +2067,85 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
             continue;
         }
 
-        ntfs_lsn_t next_undo = rec.prev_lsn;
+        ntfs_lsn_t next_undo = rec.undo_next_lsn;
         if (rec.record_type == NTFS_LFS_CLIENT_RECORD &&
             rec.data_len >= NTFS_LOG_REC_HDR_FIXED_LEN) {
-            uint16_t undo_op  = ntfs_le16(rec.payload + 0x02);
-            uint16_t undo_off = ntfs_le16(rec.payload + 0x08);
-            uint16_t undo_len = ntfs_le16(rec.payload + 0x0A);
-            uint16_t lcn_cnt  = ntfs_le16(rec.payload + 0x0E);
-            uint16_t rec_off  = ntfs_le16(rec.payload + 0x10);
-            uint16_t attr_off = ntfs_le16(rec.payload + 0x12);
-            uint16_t blk_off  = ntfs_le16(rec.payload + 0x14);
-            uint16_t blk_sz   = ntfs_le16(rec.payload + 0x16);
+            uint16_t undo_op   = ntfs_le16(rec.payload + 0x02);
+            uint16_t undo_off  = ntfs_le16(rec.payload + 0x08);
+            uint16_t undo_len  = ntfs_le16(rec.payload + 0x0A);
+            uint16_t targ_attr = ntfs_le16(rec.payload + 0x0C);
+            uint16_t lcn_cnt   = ntfs_le16(rec.payload + 0x0E);
+            uint16_t rec_off   = ntfs_le16(rec.payload + 0x10);
+            uint16_t attr_off  = ntfs_le16(rec.payload + 0x12);
+            uint16_t blk_off   = ntfs_le16(rec.payload + 0x14);
+            uint16_t blk_sz    = ntfs_le16(rec.payload + 0x16);
+            ntfs_vcn_t vcn     = ntfs_sle64(rec.payload + 0x18);
 
-            if (undo_op != NTFS_LOG_NOOP && undo_op != NTFS_LOG_COMPENSATION_RECORD &&
-                lcn_cnt > 0 &&
-                (size_t)NTFS_LOG_REC_HDR_FIXED_LEN + (size_t)lcn_cnt * 8u <= rec.data_len &&
+            if (!is_skip_op(undo_op) &&
                 (size_t)undo_off + undo_len <= rec.data_len) {
                 ntfs_lcn_t lcns[8] = {0};
-                uint16_t n = (lcn_cnt > 8u) ? 8u : lcn_cnt;
-                for (uint16_t k = 0; k < n; ++k) {
-                    lcns[k] = ntfs_sle64(rec.payload + NTFS_LOG_REC_HDR_FIXED_LEN + (size_t)k * 8u);
+                uint16_t n = 0;
+                if (lcn_cnt > 0 &&
+                    (size_t)NTFS_LOG_REC_HDR_FIXED_LEN + (size_t)lcn_cnt * 8u <= rec.data_len) {
+                    n = (lcn_cnt > 8u) ? 8u : lcn_cnt;
+                    for (uint16_t k = 0; k < n; ++k) {
+                        lcns[k] = ntfs_sle64(rec.payload + NTFS_LOG_REC_HDR_FIXED_LEN + (size_t)k * 8u);
+                    }
+                } else {
+                    /* Resolve LCNs from DPT or OAT when Undo record has lcn_cnt == 0 */
+                    dpt_entry_t *de = dpt_find(&ctx, targ_attr, vcn);
+                    if (de != NULL && de->lcn_count > 0) {
+                        uint16_t start_k = (uint16_t)(vcn - de->vcn);
+                        for (uint16_t k = start_k; k < de->lcn_count && n < 8u; ++k) {
+                            lcns[n++] = de->lcns[k];
+                        }
+                    } else {
+                        const oat_entry_t *oe = oat_find(&ctx, targ_attr);
+                        if (oe != NULL && oe->attr_type != 0 &&
+                            (!oe->is_named || oe->name_chars > 0u)) {
+                            ntfs_attr_handle_t ah;
+                            const uint8_t *aname = (oe->name_chars > 0u) ? oe->name_u16 : NULL;
+                            if (ntfs_attr_open(j->vol, oe->mft_no, oe->attr_type,
+                                               aname, oe->name_chars, &ah) == NTFS_OK) {
+                                if (ah.non_resident) {
+                                    ntfs_lcn_t lcn = NTFS_LCN_HOLE;
+                                    uint64_t contig = 0;
+                                    if (ntfs_runlist_vcn_to_lcn(&ah.runlist, vcn,
+                                                                &lcn, &contig) == NTFS_OK &&
+                                        lcn >= 0) {
+                                        lcns[n++] = lcn;
+                                    }
+                                }
+                                ntfs_attr_close(&ah);
+                            }
+                        }
+                    }
                 }
-                bool applied = false;
-                err = apply_ntfs_log_op(j->vol, undo_op, lcns, n,
-                                        rec_off, attr_off, blk_off, blk_sz,
-                                        rec.payload + undo_off, undo_len,
-                                        rec.this_lsn, false, &applied);
-                if (err != NTFS_OK) {
-                    read_log_rec_free(&rec);
-                    free(ctx.dpt);
-                    free(ctx.tt);
-                    pthread_mutex_unlock(&j->lock);
-                    return err;
-                }
-                if (applied) {
-                    undone++;
+
+                if (n > 0) {
+                    bool applied = false;
+                    err = apply_ntfs_log_op(j->vol, undo_op, lcns, n,
+                                            rec_off, attr_off, blk_off, blk_sz,
+                                            rec.payload + undo_off, undo_len,
+                                            rec.this_lsn, false, &applied);
+                    if (err != NTFS_OK) {
+                        read_log_rec_free(&rec);
+                        free(ctx.dpt);
+                        free(ctx.tt);
+                        free(ctx.oat);
+                        if (j->lf_cached) {
+                            ntfs_attr_close(&j->lf_attr);
+                            j->lf_cached = false;
+                        }
+                        ro_tc_clear(j);
+                        pthread_mutex_unlock(&j->lock);
+                        return err;
+                    }
+                    if (applied) {
+                        undone++;
+                    }
                 }
             }
-
-            next_undo = (undo_op == NTFS_LOG_COMPENSATION_RECORD)
-                ? rec.undo_next_lsn
-                : rec.prev_lsn;
         }
         /* Strictly monotonic decrease guard against cyclic log pointers */
         ctx.tt[best_idx].undo_next_lsn = (next_undo > 0 && next_undo < best_lsn) ? next_undo : 0;
@@ -1409,6 +2154,12 @@ ntfs_err_t ntfs_journal_recover(ntfs_journal_t *j, uint64_t *out_redone,
 
     free(ctx.dpt);
     free(ctx.tt);
+    free(ctx.oat);
+    if (j->lf_cached) {
+        ntfs_attr_close(&j->lf_attr);
+        j->lf_cached = false;
+    }
+    ro_tc_clear(j);
 
     if (j->vol->mft_cache != NULL) {
         ntfs_mft_cache_invalidate_all(j->vol->mft_cache);
@@ -1509,10 +2260,15 @@ static ntfs_err_t flush_tail_page_locked(ntfs_journal_t *j, bool advance_page) {
     ntfs_put_le16(j->tail_page + 0x18,
                   (uint16_t)((j->next_rec_off <= UINT16_MAX) ? j->next_rec_off : UINT16_MAX));
 
-    /* Write Tail Copy page (Pages 2/3) first if not SINGLE_PAGE_IO */
+    /* Write Tail Copy / Fast Copy page first if not SINGLE_PAGE_IO */
     if ((j->restart_flags & NTFS_LFS_RESTART_SINGLE_PAGE_IO) == 0) {
         memcpy(wbuf, j->tail_page, j->log_page_size);
-        ntfs_put_le64(wbuf + 0x08, j->tail_page_off);
+        if (j->major_version >= 2u) {
+            ntfs_put_sle64(wbuf + 0x08u, j->current_lsn);
+            ntfs_put_le32(wbuf + 0x3Cu, (uint32_t)j->tail_page_off);
+        } else {
+            ntfs_put_le64(wbuf + 0x08u, j->tail_page_off);
+        }
         ntfs_err_t err = ntfs_usa_fixup(wbuf, j->log_page_size, 0x28u);
         if (err == NTFS_OK) {
             err = logfile_pwrite(j->vol, wbuf, j->log_page_size,
@@ -1525,12 +2281,21 @@ static ntfs_err_t flush_tail_page_locked(ntfs_journal_t *j, bool advance_page) {
             free(wbuf);
             return err;
         }
-        j->tail_copy_slot = (j->tail_copy_slot == 2u) ? 3u : 2u;
+        if (j->major_version >= 2u) {
+            j->tail_copy_slot = (j->tail_copy_slot >= 33u)
+                ? 2u
+                : (uint8_t)(j->tail_copy_slot + 1u);
+        } else {
+            j->tail_copy_slot = (j->tail_copy_slot == 2u) ? 3u : 2u;
+        }
     }
 
     /* Write authoritative ring page */
     memcpy(wbuf, j->tail_page, j->log_page_size);
-    ntfs_put_sle64(wbuf + 0x08, j->current_lsn);
+    ntfs_put_sle64(wbuf + 0x08u, j->current_lsn);
+    if (j->major_version >= 2u) {
+        ntfs_put_le32(wbuf + 0x3Cu, 0u);
+    }
     ntfs_err_t err = ntfs_usa_fixup(wbuf, j->log_page_size, 0x28u);
     if (err == NTFS_OK) {
         err = logfile_pwrite(j->vol, wbuf, j->log_page_size, j->tail_page_off);
@@ -1556,8 +2321,14 @@ static ntfs_err_t write_rstr_page_locked(ntfs_journal_t *j, uint32_t page_idx,
         return NTFS_ERR_NOMEM;
     }
 
-    uint16_t usa_off = (j->major_version >= 2u) ? 0x28u : 0x1Eu;
-    uint16_t usa_cnt = (uint16_t)(1u + j->system_page_size / NTFS_USA_STRIDE);
+    /* Windows uses usa_off = 0x1E for both LFS 1.1 and LFS 2.0 */
+    uint16_t usa_off  = 0x1Eu;
+    uint16_t usa_cnt  = (uint16_t)(1u + j->system_page_size / NTFS_USA_STRIDE);
+    uint16_t min_roff = (uint16_t)NTFS_ALIGN8((size_t)usa_off + (size_t)usa_cnt * 2u);
+    uint16_t rest_off = (j->restart_offset >= min_roff) ? j->restart_offset : min_roff;
+    uint16_t rec_hlen = (j->record_header_length >= NTFS_LFS_REC_HDR_LEN)
+        ? j->record_header_length
+        : (uint16_t)NTFS_LFS_REC_HDR_LEN;
 
     ntfs_put_le32(buf + 0x00, NTFS_LFS_MAGIC_RSTR);
     ntfs_put_le16(buf + 0x04, usa_off);
@@ -1565,11 +2336,11 @@ static ntfs_err_t write_rstr_page_locked(ntfs_journal_t *j, uint32_t page_idx,
     ntfs_put_sle64(buf + 0x08, 0);
     ntfs_put_le32(buf + 0x10, j->system_page_size);
     ntfs_put_le32(buf + 0x14, j->log_page_size);
-    ntfs_put_le16(buf + 0x18, j->restart_offset);
+    ntfs_put_le16(buf + 0x18, rest_off);
     ntfs_put_le16(buf + 0x1A, j->minor_version);
     ntfs_put_le16(buf + 0x1C, j->major_version);
 
-    uint8_t *ra = buf + j->restart_offset;
+    uint8_t *ra = buf + rest_off;
     uint16_t flags = j->restart_flags;
     if (mark_clean) {
         flags |= NTFS_LFS_RESTART_VOLUME_CLEAN;
@@ -1588,7 +2359,7 @@ static ntfs_err_t write_rstr_page_locked(ntfs_journal_t *j, uint32_t page_idx,
     ntfs_put_le16(ra + 0x16, j->client_array_offset);
     ntfs_put_sle64(ra + 0x18, (int64_t)j->file_size);
     ntfs_put_le32(ra + 0x20, 0x40u);  /* last_lsn_data_length */
-    ntfs_put_le16(ra + 0x24, NTFS_LFS_REC_HDR_LEN);
+    ntfs_put_le16(ra + 0x24, rec_hlen);
     ntfs_put_le16(ra + 0x26, j->log_page_data_offset);
     ntfs_put_le32(ra + 0x28, j->open_count);
 

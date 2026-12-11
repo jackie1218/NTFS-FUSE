@@ -705,8 +705,10 @@ static ntfs_err_t create_common(ntfs_volume_t *vol, ntfs_mft_no_t dir_mft_no,
             memset(ir, 0, sizeof(ir));
             ntfs_put_le32(ir + 0x00, NTFS_AT_FILE_NAME);
             ntfs_put_le32(ir + 0x04, NTFS_COLLATION_FILENAME);
-            ntfs_put_le32(ir + 0x08, vol->boot.index_block_size);
-            ir[0x0C] = (uint8_t)vol->boot.clusters_per_index_block;
+            uint32_t ibsz = vol->boot.index_block_size;
+            uint32_t bpc  = vol->boot.bytes_per_cluster;
+            ntfs_put_le32(ir + 0x08, ibsz);
+            ir[0x0C] = (uint8_t)((ibsz >= bpc) ? (ibsz / bpc) : (ibsz / 512u));
             /* INDEX_HEADER at 0x10 */
             ntfs_put_le32(ir + 0x10, 0x10u); /* entries_offset */
             ntfs_put_le32(ir + 0x14, 0x20u); /* index_length = 16 + 16 */
